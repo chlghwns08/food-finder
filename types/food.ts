@@ -1,0 +1,61 @@
+export type HungerLevel = '많이' | '중간' | '약간' | '별로' | '디저트';
+
+export type GenderOption = '남성' | '여성' | '기타';
+
+export interface BalanceProfile {
+  flavor: '얼큰/자극' | '담백/깔끔';
+  carb: '밥/국물파' | '면/빵/가벼운식사';
+  vibe: '노포/로컬' | '트렌디/힙함';
+  budget: '가성비' | '퀄리티중시';
+}
+
+export interface UserProfile {
+  gender: GenderOption;
+  age: number;
+  neighborhood: string;
+  dislikes: string[];
+  customDislikes: string[];
+  balance: BalanceProfile;
+  soulFoods: string[];
+  customSoulFoods: string[];
+}
+
+export interface BlogReviewSnippet {
+  title: string;
+  description: string;
+  link: string;
+  postdate?: string;
+}
+
+export interface PlaceItem {
+  id: string;
+  title: string;
+  category: string;
+  genreBucket?: string;
+  roadAddress: string;
+  address: string;
+  shortRoadAddress: string;
+  lat: number;
+  lng: number;
+  distanceMeters: number | null;
+  naverMapUrl: string;
+  kakaoPlaceUrl?: string;
+  verifiedBy: 'naver-4stage' | 'naver+kakao';
+  slotIndex: number;
+  rankInSlot: number;
+  researchNote?: string;
+  reviewSnippets?: BlogReviewSnippet[];
+}
+
+export interface RecommendationSlot {
+  slot: string;
+  menuName: string;
+  menuIcon: string;
+  mapKeyword: string;
+  fallbackKeyword: string;
+  usedKeyword: string;
+  fallbackTriggered: boolean;
+  reason: string;
+  places: PlaceItem[];
+  fallbackSearchUrl: string;
+}
