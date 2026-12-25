@@ -3,10 +3,23 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import NaverMap from '@/components/NaverMap';
 import { expandRelatedTastes } from '@/lib/tasteExpander';
-import type { GenderOption, HungerLevel, PlaceItem, RecommendationSlot, UserProfile } from '@/types/food';
+import type { GenderOption, HungerLevel, PlaceItem, PriceRange, RecommendationSlot, SearchFilters, UserProfile } from '@/types/food';
 
 const PROFILE_KEY = 'food_ai_profile_v3';
 const HISTORY_KEY = 'food_ai_recent_v3';
+const FILTERS_KEY = 'food_ai_filters_v6';
+
+const PRICE_OPTIONS: { value: PriceRange; label: string }[] = [
+  { value: '전체', label: '전체' },
+  { value: '~1만', label: '~1만 원' },
+  { value: '1~2만', label: '1~2만 원' },
+  { value: '2만+', label: '2만 원+' },
+];
+
+const DEFAULT_FILTERS: SearchFilters = {
+  excludeFranchise: true,
+  priceRange: '전체',
+};
 const TOTAL_STEPS = 4;
 
 const QUICK_AREAS = ['노량진', '강남역', '잠실새내', '성수동', '홍대입구', '구의동'];
@@ -94,6 +107,10 @@ export default function HomePage() {
   const [selectedPlaceId, setSelectedPlaceId] = useState<string | null>(null);
   const [remainingToday, setRemainingToday] = useState<number | null>(null);
   const [blogResearchActive, setBlogResearchActive] = useState(false);
+  const [filters, setFilters] = useState<SearchFilters>(DEFAULT_FILTERS);
+  const [lastSearchedFilters, setLastSearchedFilters] = useState<SearchFilters | null>(null);
+  const [topFilterRelaxed, setTopFilterRelaxed] = useState<'price' | 'franchise' | null>(null);
+  const [profileUpdatedNotice, setProfileUpdatedNotice] = useState<string | null>(null);
 
   useEffect(() => {
     try {
@@ -110,6 +127,21 @@ export default function HomePage() {
           setProfile(merged);
           setDraft(merged);
         }
+      }
+      const savedFilters = localStorage.getItem(FILTERS_KEY);
+      if (savedFilters) {
+        const parsedFilters = JSON.parse(savedFilters) as Partial<SearchFilters>;
+        const validPrices: PriceRange[] = ['전체', '~1만', '1~2만', '2만+'];
+        setFilters({
+          excludeFranchise:
+            typeof parsedFilters.excludeFranchise === 'boolean'
+              ? parsedFilters.excludeFranchise
+              : true,
+          priceRange:
+            parsedFilters.priceRange && validPrices.includes(parsedFilters.priceRange)
+              ? parsedFilters.priceRange
+              : '전체',
+        });
       }
     } catch {
       // 손상된 로컬 데이터 무시
@@ -221,6 +253,18 @@ export default function HomePage() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
+  const updateFilters = (patch: Partial<SearchFilters>) => {
+    setFilters((prev) => {
+      const next: SearchFilters = { ...prev, ...patch };
+      try {
+        localStorage.setItem(FILTERS_KEY, JSON.stringify(next));
+      } catch {
+        // 로컬 저장 실패 무시
+      }
+      return next;
+    });
+  };
+
   const finishOnboarding = () => {
     if (!draft.neighborhood.trim()) {
       setStep(1);
@@ -231,12 +275,30 @@ export default function HomePage() {
       ...draft,
       neighborhood: draft.neighborhood.trim(),
     };
+    const isEditingExisting = Boolean(profile);
+    const hasProfileChanged =
+      isEditingExisting && JSON.stringify(profile) !== JSON.stringify(finalProfile);
+
     localStorage.setItem(PROFILE_KEY, JSON.stringify(finalProfile));
     setProfile(finalProfile);
     setDraft(finalProfile);
     setEditingSurvey(false);
     setCustomModalMode(null);
     setError(null);
+
+    if (hasProfileChanged) {
+      setResults([]);
+      setTopReviewed([]);
+      setSelectedPlaceId(null);
+      setSelectedGenre('전체');
+      setHunger(null);
+      setBlogResearchActive(false);
+      setTopFilterRelaxed(null);
+      setLastSearchedFilters(null);
+      setProfileUpdatedNotice(
+        `${finalProfile.neighborhood} 기준으로 취향이 반영되었어요. 아래에서 오늘 조건과 배고픔 단계를 선택해 주세요.`
+      );
+    }
   };
 
   const openEditorAt = (targetStep = 1) => {
@@ -258,11 +320,16 @@ export default function HomePage() {
 
   const requestRecommendation = async (level: HungerLevel) => {
     if (!profile) return;
+    const activeFilters: SearchFilters = { ...filters };
     setHunger(level);
     setLoading(true);
     setError(null);
+    setProfileUpdatedNotice(null);
+    setResults([]);
+    setTopReviewed([]);
     setSelectedPlaceId(null);
     setSelectedGenre('전체');
+    setTopFilterRelaxed(null);
 
     let recentMenus: string[] = [];
     try {
@@ -275,7 +342,7 @@ export default function HomePage() {
       const res = await fetch('/api/recommend', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ profile, hunger: level, recentMenus }),
+        body: JSON.stringify({ profile, hunger: level, recentMenus, filters: activeFilters }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || '추천 요청에 실패했습니다.');
@@ -285,6 +352,8 @@ export default function HomePage() {
       setResults(recs);
       setTopReviewed(tops);
       setBlogResearchActive(Boolean(data.verificationMeta?.blogResearchActive));
+      setTopFilterRelaxed(data.verificationMeta?.topFilterRelaxed || null);
+      setLastSearchedFilters(activeFilters);
 
       const firstInCurrent =
         activeTab === 'top' ? tops[0] : recs.flatMap((r) => r.places)[0] || tops[0];
@@ -762,6 +831,14 @@ export default function HomePage() {
   const allDislikes = [...profile.dislikes, ...profile.customDislikes];
   const allSoulFoods = [...profile.soulFoods, ...profile.customSoulFoods];
   const hasAnyResults = results.length > 0 || topReviewed.length > 0;
+  const filtersDirty = Boolean(
+    !loading &&
+      hasAnyResults &&
+      hunger &&
+      lastSearchedFilters &&
+      (lastSearchedFilters.excludeFranchise !== filters.excludeFranchise ||
+        lastSearchedFilters.priceRange !== filters.priceRange)
+  );
 
   return (
     <main className="mx-auto max-w-md px-5 py-7 pb-14">
@@ -800,7 +877,68 @@ export default function HomePage() {
         ))}
       </div>
 
-      <div className="mt-4 grid grid-cols-5 gap-1.5">
+      {profileUpdatedNotice && (
+        <div className="mt-3 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-semibold text-emerald-800">
+          ✨ {profileUpdatedNotice}
+        </div>
+      )}
+
+      {/* 오늘 조건 바: 1인 한 끼 가격대 + 프랜차이즈 제외 */}
+      <section className="mt-4 rounded-2xl border border-neutral-200 bg-white p-3.5 shadow-sm">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs font-extrabold text-neutral-800">💰 1인 한 끼 예산</span>
+          <span className="text-[10px] text-neutral-400">
+            {hunger === '디저트' ? '디저트 단계는 예산 필터 미적용' : '업종·메뉴 추정 기준'}
+          </span>
+        </div>
+        <div className="mt-2 grid grid-cols-4 gap-1.5">
+          {PRICE_OPTIONS.map(({ value, label }) => {
+            const active = filters.priceRange === value;
+            return (
+              <button
+                key={value}
+                type="button"
+                disabled={loading}
+                onClick={() => updateFilters({ priceRange: value })}
+                className={`rounded-xl border py-2 text-[11px] font-bold transition ${
+                  active
+                    ? 'border-neutral-900 bg-neutral-900 text-white shadow-sm'
+                    : 'border-neutral-200 bg-neutral-50 text-neutral-700 hover:border-neutral-400'
+                }`}
+              >
+                {label}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="mt-3 flex items-center justify-between gap-2 border-t border-neutral-100 pt-2.5">
+          <div>
+            <p className="text-xs font-extrabold text-neutral-800">🏪 프랜차이즈 제외</p>
+            <p className="text-[10px] text-neutral-400">
+              지점명·주요 체인점 제외 (동네 본점은 유지)
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={filters.excludeFranchise}
+            disabled={loading}
+            onClick={() => updateFilters({ excludeFranchise: !filters.excludeFranchise })}
+            className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition ${
+              filters.excludeFranchise ? 'bg-emerald-600' : 'bg-neutral-300'
+            }`}
+          >
+            <span
+              className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition ${
+                filters.excludeFranchise ? 'translate-x-6' : 'translate-x-1'
+              }`}
+            />
+          </button>
+        </div>
+      </section>
+
+      <div className="mt-3.5 grid grid-cols-5 gap-1.5">
         {HUNGER_LEVELS.map(({ value, emoji, desc }) => (
           <button
             key={value}
@@ -825,6 +963,17 @@ export default function HomePage() {
           </button>
         ))}
       </div>
+
+      {filtersDirty && hunger && (
+        <button
+          type="button"
+          onClick={() => requestRecommendation(hunger)}
+          className="mt-3 w-full rounded-xl bg-emerald-600 py-3 text-xs font-extrabold text-white shadow-sm transition hover:bg-emerald-700"
+        >
+          🔄 바뀐 조건으로 다시 추천받기 ({hunger} · {filters.priceRange}
+          {filters.excludeFranchise ? ' · 프랜차이즈 제외' : ''})
+        </button>
+      )}
 
       {remainingToday !== null && (
         <p className="mt-2.5 text-right text-[11px] text-neutral-400">
@@ -852,6 +1001,24 @@ export default function HomePage() {
 
       {!loading && hasAnyResults && (
         <div className="mt-5 space-y-4">
+          {/* 현재 결과에 적용된 조건 표시 */}
+          {lastSearchedFilters &&
+            (lastSearchedFilters.excludeFranchise ||
+              (lastSearchedFilters.priceRange !== '전체' && hunger !== '디저트')) && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                {lastSearchedFilters.excludeFranchise && (
+                  <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 font-bold text-emerald-700">
+                    ✓ 프랜차이즈 제외 적용
+                  </span>
+                )}
+                {lastSearchedFilters.priceRange !== '전체' && hunger !== '디저트' && (
+                  <span className="rounded-full border border-neutral-200 bg-white px-2.5 py-0.5 font-semibold text-neutral-600">
+                    💰 1인 {lastSearchedFilters.priceRange} 추정 (업종·메뉴 기준)
+                  </span>
+                )}
+              </div>
+            )}
+
           {/* 2가지 보기 카테고리 전환 탭 */}
           <div className="grid grid-cols-2 gap-1.5 rounded-2xl border border-neutral-200 bg-neutral-100 p-1">
             <button
@@ -915,6 +1082,18 @@ export default function HomePage() {
                   {rec.fallbackTriggered && (
                     <p className="mt-2 rounded-lg bg-amber-50 px-2.5 py-1.5 text-[11px] font-medium text-amber-800">
                       💡 {profile.neighborhood} 반경 내 &lsquo;{rec.mapKeyword}&rsquo; 매장이 없어 &lsquo;{rec.usedKeyword}&rsquo;(으)로 자동 재검색했어요.
+                    </p>
+                  )}
+
+                  {rec.filterRelaxed === 'price' && (
+                    <p className="mt-2 rounded-lg bg-neutral-100 px-2.5 py-1.5 text-[11px] font-medium text-neutral-600">
+                      ℹ️ 해당 메뉴는 선택하신 가격대 추정 매장이 적어 가격 필터만 완화해 보여드려요.
+                    </p>
+                  )}
+
+                  {rec.filterRelaxed === 'franchise' && (
+                    <p className="mt-2 rounded-lg bg-neutral-100 px-2.5 py-1.5 text-[11px] font-medium text-neutral-600">
+                      ℹ️ 반경 내 로컬 개인 매장이 적어 프랜차이즈 제외 필터를 일시 완화했어요.
                     </p>
                   )}
 
@@ -1029,6 +1208,17 @@ export default function HomePage() {
                   </p>
                 </div>
               </div>
+
+              {topFilterRelaxed === 'price' && (
+                <p className="mt-2.5 rounded-lg bg-neutral-100 px-2.5 py-1.5 text-[11px] font-medium text-neutral-600">
+                  ℹ️ 선택하신 가격대에 해당하는 매장이 적어 가격 필터를 완화해 보여드려요.
+                </p>
+              )}
+              {topFilterRelaxed === 'franchise' && (
+                <p className="mt-2.5 rounded-lg bg-neutral-100 px-2.5 py-1.5 text-[11px] font-medium text-neutral-600">
+                  ℹ️ 반경 내 로컬 매장이 적어 프랜차이즈 제외 필터를 일시 완화했어요.
+                </p>
+              )}
 
               {/* 장르 필터 칩 */}
               {availableGenres.length > 2 && (

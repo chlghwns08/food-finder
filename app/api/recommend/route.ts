@@ -6,9 +6,16 @@ import {
   resolveNeighborhoodCenter,
   searchVerifiedPlacesWithFallback,
 } from '@/lib/placeVerifier';
-import type { HungerLevel, RecommendationSlot, UserProfile } from '@/types/food';
+import type {
+  HungerLevel,
+  PriceRange,
+  RecommendationSlot,
+  SearchFilters,
+  UserProfile,
+} from '@/types/food';
 
 const VALID_HUNGER = new Set<HungerLevel>(['많이', '중간', '약간', '별로', '디저트']);
+const VALID_PRICE_RANGES = new Set<PriceRange>(['전체', '~1만', '1~2만', '2만+']);
 const VALID_DISLIKES = new Set([
   '오이', '고수', '해산물/회', '매운 음식', '내장류', '느끼한 음식', '견과류/알레르기', '마늘/파/생양파',
 ]);
@@ -86,7 +93,6 @@ function sanitizeCustomList(raw: unknown, maxItems = 5, maxLen = 14): string[] {
 }
 
 function extractJsonArrayText(rawContent: string): string | null {
-  // 무료 라우팅 모델(openrouter/free)이 <think>...</think>를 붙여 출력할 때 제거
   const cleaned = rawContent.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
   const match = cleaned.match(/\[[\s\S]*\]/);
   return match ? match[0] : null;
@@ -112,7 +118,6 @@ async function enrichWithBlogResearch(
   openRouterKey: string,
   model: string
 ): Promise<boolean> {
-  // 각 슬롯의 1~2순위 검증 매장에 대해 블로그 후기 병렬 조회
   const targetRefs: { slotIdx: number; placeIdx: number; title: string }[] = [];
   slots.forEach((slot, slotIdx) => {
     slot.places.slice(0, 2).forEach((place, placeIdx) => {
@@ -143,7 +148,6 @@ async function enrichWithBlogResearch(
 
   if (gathered.length === 0) return false;
 
-  // 수집된 실제 후기를 바탕으로 1회 배치 요약 호출 (추가 비용 극소화)
   try {
     const summaryRes = await fetch('https://openrouter.ai/api/v1/chat/completions', {
       method: 'POST',
@@ -151,6 +155,7 @@ async function enrichWithBlogResearch(
         Authorization: `Bearer ${openRouterKey}`,
         'Content-Type': 'application/json',
       },
+      signal: AbortSignal.timeout(9000),
       body: JSON.stringify({
         model,
         temperature: 0.3,
@@ -158,7 +163,7 @@ async function enrichWithBlogResearch(
           {
             role: 'system',
             content:
-              '당신은 식당 후기 자료조사 요약가입니다. 주어진 실제 블로그 발췌문만 근거로 각 식당의 대표 메뉴·분위기·특징을 한국어 1문장(45자 이내)으로 요약하세요. 발췌문에 없는 내용은 절대 지어내지 마세요. JSON 객체 {"key": "요약"} 형식만 출력하세요.',
+              '당신은 식당 후기 자료조사 요약가입니다. 주어진 실제 블로그 발췌문만 근거로 각 식당의 대표 메뉴·분위기·특징(가격 언급이 있으면 포함)을 한국어 1문장(48자 이내)으로 요약하세요. 발췌문에 없는 내용은 절대 지어내지 마세요. JSON 객체 {"key": "요약"} 형식만 출력하세요.',
           },
           {
             role: 'user',
@@ -183,7 +188,7 @@ async function enrichWithBlogResearch(
       }
     }
   } catch {
-    // AI 요약 실패 시 원문 블로그 스니펫 그대로 노출
+    // AI 요약 지연/실패 시 원문 블로그 스니펫 그대로 노출
   }
 
   return true;
@@ -203,11 +208,18 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const rawProfile = body?.profile as Partial<UserProfile> | undefined;
     const hunger = body?.hunger as HungerLevel | undefined;
+    const rawFilters = body?.filters as Partial<SearchFilters> | undefined;
 
     const neighborhood = sanitizeText(rawProfile?.neighborhood, 24);
     if (!neighborhood || !hunger || !VALID_HUNGER.has(hunger)) {
       return NextResponse.json({ error: '동네 이름과 배고픔 단계가 올바르지 않습니다.' }, { status: 400 });
     }
+
+    const excludeFranchise = rawFilters?.excludeFranchise !== false;
+    const priceRange: PriceRange =
+      rawFilters?.priceRange && VALID_PRICE_RANGES.has(rawFilters.priceRange)
+        ? rawFilters.priceRange
+        : '전체';
 
     const presetDislikes = Array.isArray(rawProfile?.dislikes)
       ? rawProfile.dislikes.filter((v): v is string => typeof v === 'string' && VALID_DISLIKES.has(v))
@@ -257,6 +269,19 @@ export async function POST(req: NextRequest) {
     const month = nowKst.getUTCMonth() + 1;
     const hour = nowKst.getUTCHours();
 
+    const priceRuleText =
+      hunger === '디저트' || priceRange === '전체'
+        ? '가격대 제한 없음'
+        : priceRange === '~1만'
+          ? '1인 한 끼 1만 원 이하 가성비 메뉴만 선정 (예: 국밥, 칼국수, 제육백반, 분식, 우동, 카레, 김치찌개, 돈가스 등. 스테이크·오마카세·고가 구이류·코스요리 절대 제외)'
+          : priceRange === '1~2만'
+            ? '1인 한 끼 1~2만 원대 표준 식사 메뉴 위주 선정 (예: 수제버거, 파스타, 라멘, 돈가스 정식, 초밥, 쌀국수, 타코, 솥밥, 찌개 정식 등)'
+            : '1인 2만 원 이상 퀄리티 있는 특식·고기 구이·초밥/회·스테이크·요리 위주 선정 (저렴한 김밥·분식·컵밥·패스트푸드 제외)';
+
+    const franchiseRuleText = excludeFranchise
+      ? '프랜차이즈 제외 모드 ON: 대형 체인점·패스트푸드 위주 메뉴보다는 동네 개인·로컬 전문점이 많은 메뉴 키워드로 선정하세요.'
+      : '프랜차이즈 포함 허용';
+
     const systemPrompt = `당신은 한국 동네 맛집 큐레이션 AI입니다.
 반드시 JSON 배열(정확히 3개 객체)만 출력하세요. 코드블록(\`\`\`)이나 부가 설명은 절대 붙이지 마세요.
 중요: 절대 특정 식당 상호명(가게 이름)을 지어내거나 출력하지 마세요. 오직 음식 메뉴와 네이버 검색용 키워드만 출력합니다.
@@ -271,13 +296,15 @@ export async function POST(req: NextRequest) {
    - 약간: 가벼운 식사 (포케, 샌드위치, 분식, 우동, 타코 등)
    - 별로: 소량·간단식 (죽, 샐러드, 만두, 요거트볼 등)
    - 디저트: 카페·베이커리·달달한 디저트 (소금빵, 젤라토, 케이크, 빙수 등)
-4. 3개 슬롯 역할을 반드시 구분하세요:
-   - 슬롯 1: "취향 직격" (좋아하는 음식과 밸런스 성향에 가장 맞는 안전픽)
-   - 슬롯 2: "연관 취향 발견" (사용자가 직접 고르진 않았지만, 확장된 연관 음식군 [${relatedTastes.join(', ') || '다양한 인기 장르'}] 중에서 입맛에 잘 맞을 새로운 발견 메뉴)
+4. 1인 예산 조건: ${priceRuleText}
+5. 프랜차이즈 조건: ${franchiseRuleText}
+6. 3개 슬롯 역할을 반드시 구분하세요:
+   - 슬롯 1: "취향 직격" (좋아하는 음식과 밸런스 성향, 예산에 가장 맞는 안전픽)
+   - 슬롯 2: "연관 취향 발견" (사용자가 직접 고르진 않았지만, 확장된 연관 음식군 [${relatedTastes.join(', ') || '다양한 인기 장르'}] 중에서 입맛과 예산에 잘 맞을 새로운 발견 메뉴)
    - 슬롯 3: "트렌드·시즌" (${month}월 계절감 및 최근 한국에서 인기 있는 트렌드 메뉴)
-5. mapKeyword는 네이버 지역 검색에서 실제 식당이 잘 검색되는 1~2단어 핵심 명사(예: "감자 뇨끼", "쌀국수", "소금빵")로 적으세요.
-6. fallbackKeyword는 해당 동네에 mapKeyword 매장이 없을 때 1회 자동 재검색할 더 넓은 상위 장르 키워드(예: "감자 뇨끼" -> "파스타", "분짜" -> "쌀국수", "젤라토" -> "디저트 카페")를 반드시 함께 적으세요.
-7. menuIcon에는 해당 음식 모습에 어울리는 이모지 1개를 넣으세요.
+7. mapKeyword는 네이버 지역 검색에서 실제 식당이 잘 검색되는 1~2단어 핵심 명사(예: "감자 뇨끼", "쌀국수", "소금빵")로 적으세요.
+8. fallbackKeyword는 해당 동네에 mapKeyword 매장이 없을 때 1회 자동 재검색할 더 넓은 상위 장르 키워드(예: "감자 뇨끼" -> "파스타", "분짜" -> "쌀국수", "젤라토" -> "디저트 카페")를 반드시 함께 적으세요.
+9. menuIcon에는 해당 음식 모습에 어울리는 이모지 1개를 넣으세요.
 
 출력 JSON 스키마:
 [
@@ -287,7 +314,7 @@ export async function POST(req: NextRequest) {
     "menuIcon": "🍜",
     "mapKeyword": "1차검색어",
     "fallbackKeyword": "상위대체검색어",
-    "reason": "취향·배고픔·시간대를 반영한 1문장 추천 이유"
+    "reason": "취향·배고픔·예산·시간대를 반영한 1문장 추천 이유"
   }
 ]`;
 
@@ -298,6 +325,8 @@ export async function POST(req: NextRequest) {
 자동 확장된 연관 음식 후보: ${relatedTastes.join(', ') || '없음'}
 절대 못 먹는 음식(직접 입력 포함): ${allDislikes.join(', ') || '없음'}
 배고픔 단계: ${hunger}
+1인 한 끼 예산: ${hunger === '디저트' ? '디저트(예산 필터 미적용)' : priceRange}
+프랜차이즈 제외: ${excludeFranchise ? '예(개인·로컬 매장 우선)' : '아니오'}
 현재 한국 시각: ${month}월 ${hour}시`;
 
     // 1단계: AI 추천 호출 + 동네 중심 좌표 파악을 병렬 실행
@@ -308,6 +337,7 @@ export async function POST(req: NextRequest) {
           Authorization: `Bearer ${openRouterKey}`,
           'Content-Type': 'application/json',
         },
+        signal: AbortSignal.timeout(28000),
         body: JSON.stringify({
           model,
           temperature: 0.75,
@@ -332,13 +362,16 @@ export async function POST(req: NextRequest) {
     const rawContent: string = aiJson?.choices?.[0]?.message?.content || '';
     const jsonArrStr = extractJsonArrayText(rawContent);
     if (!jsonArrStr) {
-      return NextResponse.json({ error: 'AI 응답에서 JSON을 추출하지 못했습니다. 잠시 후 다시 시도해 주세요.' }, { status: 502 });
+      return NextResponse.json(
+        { error: 'AI 응답에서 JSON을 추출하지 못했습니다. 잠시 후 다시 시도해 주세요.' },
+        { status: 502 }
+      );
     }
 
     const menuItems: AiMenuItem[] = JSON.parse(jsonArrStr).slice(0, 3);
 
-    // 2단계: [AI 추천 3슬롯 4중 검증]과 [동네 리뷰 많은 순 TOP 수집]을 동시에 병렬 실행
-    const [recommendations, topReviewed] = await Promise.all([
+    // 2단계: [AI 추천 3슬롯 검증]과 [동네 리뷰 많은 순 TOP 수집]을 동시에 병렬 실행
+    const [recommendations, topResult] = await Promise.all([
       Promise.all(
         menuItems.map(async (item, idx) => {
           const primaryKw = (item.mapKeyword || item.menuName).trim();
@@ -355,6 +388,9 @@ export async function POST(req: NextRequest) {
             kakaoRestKey,
             maxRadiusMeters,
             allDislikes,
+            excludeFranchise,
+            priceRange,
+            hunger,
           });
 
           return {
@@ -365,6 +401,7 @@ export async function POST(req: NextRequest) {
             fallbackKeyword: fallbackKw,
             usedKeyword: verified.usedKeyword,
             fallbackTriggered: verified.fallbackTriggered,
+            filterRelaxed: verified.filterRelaxed,
             reason: item.reason,
             places: verified.places,
             fallbackSearchUrl: `https://map.naver.com/p/search/${encodeURIComponent(
@@ -382,10 +419,12 @@ export async function POST(req: NextRequest) {
         kakaoRestKey,
         maxRadiusMeters,
         allDislikes,
+        excludeFranchise,
+        priceRange,
       }),
     ]);
 
-    // 3단계: (NAVER API HUB에 '블로그'가 켜져 있을 경우) 실제 블로그 후기 기반 자료조사 요약 자동 부착
+    // 3단계: 실제 블로그 후기 기반 자료조사 요약 자동 부착
     const blogResearchActive = await enrichWithBlogResearch(
       recommendations,
       neighborhood,
@@ -397,7 +436,7 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({
       recommendations,
-      topReviewed,
+      topReviewed: topResult.places,
       model,
       remainingToday: rate.remaining,
       verificationMeta: {
@@ -405,9 +444,22 @@ export async function POST(req: NextRequest) {
         centerResolved: Boolean(center),
         kakaoCrossCheckEnabled: Boolean(kakaoRestKey),
         blogResearchActive,
+        appliedFilters: {
+          excludeFranchise,
+          priceRange: hunger === '디저트' ? '전체' : priceRange,
+        },
+        topFilterRelaxed: topResult.filterRelaxed,
       },
     });
   } catch (err) {
+    const isTimeout =
+      err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+    if (isTimeout) {
+      return NextResponse.json(
+        { error: '무료 AI 모델 응답이 지연되어 시간 초과되었습니다. 잠시 후 한 번 더 눌러 주세요.' },
+        { status: 504 }
+      );
+    }
     const message = err instanceof Error ? err.message : '알 수 없는 서버 오류';
     return NextResponse.json({ error: message }, { status: 500 });
   }

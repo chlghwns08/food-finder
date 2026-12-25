@@ -2,6 +2,13 @@ export type HungerLevel = '많이' | '중간' | '약간' | '별로' | '디저트
 
 export type GenderOption = '남성' | '여성' | '기타';
 
+export type PriceRange = '전체' | '~1만' | '1~2만' | '2만+';
+
+export interface SearchFilters {
+  excludeFranchise: boolean;
+  priceRange: PriceRange;
+}
+
 export interface BalanceProfile {
   flavor: '얼큰/자극' | '담백/깔끔';
   carb: '밥/국물파' | '면/빵/가벼운식사';
@@ -55,6 +62,7 @@ export interface RecommendationSlot {
   fallbackKeyword: string;
   usedKeyword: string;
   fallbackTriggered: boolean;
+  filterRelaxed?: 'price' | 'franchise' | null;
   reason: string;
   places: PlaceItem[];
   fallbackSearchUrl: string;
