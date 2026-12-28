@@ -1,8 +1,43 @@
+// UI는 3단계('많이' | '약간' | '디저트')만 사용하며, lib/placeVerifier.ts 호환용으로 기존 유니온 유지
 export type HungerLevel = '많이' | '중간' | '약간' | '별로' | '디저트';
 
 export type GenderOption = '남성' | '여성' | '기타';
 
 export type PriceRange = '전체' | '~1만' | '1~2만' | '2만+';
+
+export type PartyOption = '전체' | '혼밥' | '커플' | '친구' | '단체';
+
+export type MealTime = '전체' | '점심' | '저녁';
+
+export type MealStyle =
+  | '전체'
+  | '가성비·무한리필'
+  | '든든한 한끼'
+  | '브런치·분위기'
+  | '기념일·특별한날'
+  | '타코·이색';
+
+export interface GeoPoint {
+  lat: number;
+  lng: number;
+}
+
+export interface CuratedPlace {
+  sid: string;
+  name: string;
+  type: '먹거리' | '놀거리';
+  category: string;
+  themes: string[];
+  tags: string[];
+  summary: string;
+  address: string;
+  lat: number;
+  lng: number;
+  naverMapUrl: string;
+  overlapCount: number;
+  memos: string[];
+  videoUrls: string[];
+}
 
 export interface SearchFilters {
   excludeFranchise: boolean;
