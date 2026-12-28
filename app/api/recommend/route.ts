@@ -14,15 +14,56 @@ import type {
   UserProfile,
 } from '@/types/food';
 
+type PartyOption = '전체' | '혼밥' | '커플' | '친구' | '단체';
+type MealTime = '전체' | '점심' | '저녁';
+type MealStyle =
+  | '전체'
+  | '가성비·무한리필'
+  | '든든한 한끼'
+  | '브런치·분위기'
+  | '기념일·특별한날'
+  | '타코·이색';
+
 const VALID_HUNGER = new Set<HungerLevel>(['많이', '중간', '약간', '별로', '디저트']);
 const VALID_PRICE_RANGES = new Set<PriceRange>(['전체', '~1만', '1~2만', '2만+']);
+const VALID_PARTY_SIZES = new Set<PartyOption>(['전체', '혼밥', '커플', '친구', '단체']);
+const VALID_MEAL_TIMES = new Set<MealTime>(['전체', '점심', '저녁']);
+const VALID_MEAL_STYLES = new Set<MealStyle>([
+  '전체',
+  '가성비·무한리필',
+  '든든한 한끼',
+  '브런치·분위기',
+  '기념일·특별한날',
+  '타코·이색',
+]);
+
 const VALID_DISLIKES = new Set([
-  '오이', '고수', '해산물/회', '매운 음식', '내장류', '느끼한 음식', '견과류/알레르기', '마늘/파/생양파',
+  '오이',
+  '고수',
+  '해산물/회',
+  '매운 음식',
+  '내장류',
+  '느끼한 음식',
+  '견과류/알레르기',
+  '마늘/파/생양파',
 ]);
 const VALID_SOUL_FOODS = new Set([
-  '국밥', '파스타', '마라탕', '초밥', '제육볶음', '수제버거',
-  '쌀국수', '떡볶이', '라멘', '돈가스', '칼국수', '타코',
-  '치킨', '삼겹살', '피자', '만두',
+  '국밥',
+  '파스타',
+  '마라탕',
+  '초밥',
+  '제육볶음',
+  '수제버거',
+  '쌀국수',
+  '떡볶이',
+  '라멘',
+  '돈가스',
+  '칼국수',
+  '타코',
+  '치킨',
+  '삼겹살',
+  '피자',
+  '만두',
 ]);
 
 const memoryRateMap = new Map<string, { count: number; date: string }>();
@@ -175,7 +216,10 @@ async function enrichWithBlogResearch(
 
     if (summaryRes.ok) {
       const json = await summaryRes.json();
-      const raw = (json?.choices?.[0]?.message?.content || '').replace(/<think>[\s\S]*?<\/think>/gi, '');
+      const raw = (json?.choices?.[0]?.message?.content || '').replace(
+        /<think>[\s\S]*?<\/think>/gi,
+        ''
+      );
       const objMatch = raw.match(/\{[\s\S]*\}/);
       if (objMatch) {
         const parsed = JSON.parse(objMatch[0]) as Record<string, string>;
@@ -200,7 +244,9 @@ export async function POST(req: NextRequest) {
     const rate = await checkDailyRateLimit(ip);
     if (!rate.allowed) {
       return NextResponse.json(
-        { error: `오늘의 무료 추천 한도(${rate.limit}회)를 모두 사용했습니다. 내일 다시 이용해 주세요.` },
+        {
+          error: `오늘의 무료 추천 한도(${rate.limit}회)를 모두 사용했습니다. 내일 다시 이용해 주세요.`,
+        },
         { status: 429 }
       );
     }
@@ -212,7 +258,10 @@ export async function POST(req: NextRequest) {
 
     const neighborhood = sanitizeText(rawProfile?.neighborhood, 24);
     if (!neighborhood || !hunger || !VALID_HUNGER.has(hunger)) {
-      return NextResponse.json({ error: '동네 이름과 배고픔 단계가 올바르지 않습니다.' }, { status: 400 });
+      return NextResponse.json(
+        { error: '동네 이름과 배고픔 단계가 올바르지 않습니다.' },
+        { status: 400 }
+      );
     }
 
     const excludeFranchise = rawFilters?.excludeFranchise !== false;
@@ -221,14 +270,26 @@ export async function POST(req: NextRequest) {
         ? rawFilters.priceRange
         : '전체';
 
+    const partySize: PartyOption = VALID_PARTY_SIZES.has(body?.partySize)
+      ? body.partySize
+      : '전체';
+    const mealTime: MealTime = VALID_MEAL_TIMES.has(body?.mealTime) ? body.mealTime : '전체';
+    const mealStyle: MealStyle = VALID_MEAL_STYLES.has(body?.mealStyle)
+      ? body.mealStyle
+      : '전체';
+
     const presetDislikes = Array.isArray(rawProfile?.dislikes)
-      ? rawProfile.dislikes.filter((v): v is string => typeof v === 'string' && VALID_DISLIKES.has(v))
+      ? rawProfile.dislikes.filter(
+          (v): v is string => typeof v === 'string' && VALID_DISLIKES.has(v)
+        )
       : [];
     const customDislikes = sanitizeCustomList(rawProfile?.customDislikes, 5, 14);
     const allDislikes = Array.from(new Set([...presetDislikes, ...customDislikes]));
 
     const presetSoulFoods = Array.isArray(rawProfile?.soulFoods)
-      ? rawProfile.soulFoods.filter((v): v is string => typeof v === 'string' && VALID_SOUL_FOODS.has(v)).slice(0, 5)
+      ? rawProfile.soulFoods
+          .filter((v): v is string => typeof v === 'string' && VALID_SOUL_FOODS.has(v))
+          .slice(0, 5)
       : [];
     const customSoulFoods = sanitizeCustomList(rawProfile?.customSoulFoods, 5, 14);
     const allSoulFoods = Array.from(new Set([...presetSoulFoods, ...customSoulFoods]));
@@ -278,6 +339,39 @@ export async function POST(req: NextRequest) {
             ? '1인 한 끼 1~2만 원대 표준 식사 메뉴 위주 선정 (예: 수제버거, 파스타, 라멘, 돈가스 정식, 초밥, 쌀국수, 타코, 솥밥, 찌개 정식 등)'
             : '1인 2만 원 이상 퀄리티 있는 특식·고기 구이·초밥/회·스테이크·요리 위주 선정 (저렴한 김밥·분식·컵밥·패스트푸드 제외)';
 
+    const partyRuleText =
+      partySize === '혼밥'
+        ? '1인 혼밥 최적화: 혼자 먹기 편한 1인 식사 메뉴만 선정 (예: 국밥, 라멘, 돈가스, 덮밥, 쌀국수, 초밥, 1인 샤브 등). 2인 이상 주문 필수인 삼겹살/고깃집·곱창·대형 전골·횟집 절대 제외.'
+        : partySize === '커플'
+          ? '2인·커플 데이트 최적화: 분위기가 좋고 둘이 먹기 좋은 메뉴 최우선 (예: 파스타, 브런치, 와인·다이닝, 이자카야, 타코, 스테이크, 오마카세, 감성 디저트 카페 등). 투박한 기사식당·혼밥 전용 분식 지양.'
+          : partySize === '친구'
+            ? '친구·동료(2~3인) 최적화: 같이 먹기 좋고 만족도 높은 메뉴 우선 (예: 고기 구이, 무한리필, 타코, 노포 맛집, 치킨, 피자, 이자카야, 곱창, 마라탕 등).'
+            : partySize === '단체'
+              ? '단체·모임(4인+) 최적화: 여럿이 앉기 좋고 나눠 먹기 좋은 메뉴 우선 (예: 삼겹살·갈비, 고기/샤브 무한리필, 중식 요리, 횟집, 전골, 룸식당 등). 협소한 1인 전용 다찌·혼밥집 제외.'
+              : '인원 제한 없음';
+
+    const mealTimeRuleText =
+      hunger === '디저트'
+        ? '디저트·카페 기준 (시간대 제약 없음)'
+        : mealTime === '점심'
+          ? '점심 식사 기준: 낮에 먹기 좋은 메뉴 선정 (백반, 국밥, 돈가스, 브런치, 파스타, 라멘, 칼국수, 덮밥, 쌀국수 등). 저녁 전용 술집·포차·호프·칵테일바 절대 제외.'
+          : mealTime === '저녁'
+            ? '저녁 식사 기준: 저녁 한 끼·모임에 어울리는 메뉴 선정 (고기 구이, 무한리필, 이자카야, 다이닝, 횟집, 곱창, 전골, 파스타, 타코 등). 아침/점심 전용 가벼운 샌드위치·토스트 위주 지양.'
+            : '시간대 제한 없음';
+
+    const mealStyleRuleText =
+      hunger === '디저트' || mealStyle === '전체'
+        ? '스타일 제한 없음'
+        : mealStyle === '가성비·무한리필'
+          ? '가성비·무한리필 최우선: 양 많고 가격 대비 만족도 높은 무한리필(고기·샤브샤브·초밥 등), 국밥, 제육백반, 돈가스, 칼국수, 노포 가성비 메뉴로 3개 중 최소 2개 이상 선정.'
+          : mealStyle === '든든한 한끼'
+            ? '든든한 한끼 최우선: 포만감이 확실한 밥·국물·고기·정식류 위주 선정.'
+            : mealStyle === '브런치·분위기'
+              ? '브런치·분위기 최우선: 브런치, 파스타, 양식, 베이커리 카페, 와인·감성 다이닝 위주 선정.'
+              : mealStyle === '기념일·특별한날'
+                ? '기념일·특별한날 최우선: 오마카세, 스테이크, 파인다이닝, 코스 요리, 분위기 좋은 와인 다이닝 등 격식 있는 메뉴 선정.'
+                : '타코·이색 최우선: 타코·멕시칸, 태국/베트남/인도 커리 등 이국적·이색 요리 위주 선정.';
+
     const franchiseRuleText = excludeFranchise
       ? '프랜차이즈 제외 모드 ON: 대형 체인점·패스트푸드 위주 메뉴보다는 동네 개인·로컬 전문점이 많은 메뉴 키워드로 선정하세요.'
       : '프랜차이즈 포함 허용';
@@ -291,20 +385,23 @@ export async function POST(req: NextRequest) {
 1. 기피 음식(${allDislikes.join(', ') || '없음'})이 주재료이거나 핵심 토핑인 메뉴는 100% 제외하세요.
 2. 최근 추천 메뉴(${safeRecent.join(', ') || '없음'})와 겹치지 않게 고르세요.
 3. 배고픔 단계("${hunger}")에 딱 맞는 식사량의 음식만 고르세요:
-   - 많이: 포만감 높은 식사 (국밥, 돈가스, 덮밥, 중식, 고기류 등)
+   - 많이: 든든하고 포만감 높은 식사 (국밥, 돈가스, 덮밥, 중식, 고기류, 무한리필, 백반 등)
    - 중간: 표준적인 한 끼 (백반, 파스타, 라멘, 쌀국수, 카레 등)
-   - 약간: 가벼운 식사 (포케, 샌드위치, 분식, 우동, 타코 등)
+   - 약간: 가볍고 부담 없는 식사 (포케, 샌드위치, 브런치, 분식, 우동, 타코, 만두, 샐러드 등)
    - 별로: 소량·간단식 (죽, 샐러드, 만두, 요거트볼 등)
-   - 디저트: 카페·베이커리·달달한 디저트 (소금빵, 젤라토, 케이크, 빙수 등)
-4. 1인 예산 조건: ${priceRuleText}
-5. 프랜차이즈 조건: ${franchiseRuleText}
-6. 3개 슬롯 역할을 반드시 구분하세요:
-   - 슬롯 1: "취향 직격" (좋아하는 음식과 밸런스 성향, 예산에 가장 맞는 안전픽)
-   - 슬롯 2: "연관 취향 발견" (사용자가 직접 고르진 않았지만, 확장된 연관 음식군 [${relatedTastes.join(', ') || '다양한 인기 장르'}] 중에서 입맛과 예산에 잘 맞을 새로운 발견 메뉴)
-   - 슬롯 3: "트렌드·시즌" (${month}월 계절감 및 최근 한국에서 인기 있는 트렌드 메뉴)
-7. mapKeyword는 네이버 지역 검색에서 실제 식당이 잘 검색되는 1~2단어 핵심 명사(예: "감자 뇨끼", "쌀국수", "소금빵")로 적으세요.
-8. fallbackKeyword는 해당 동네에 mapKeyword 매장이 없을 때 1회 자동 재검색할 더 넓은 상위 장르 키워드(예: "감자 뇨끼" -> "파스타", "분짜" -> "쌀국수", "젤라토" -> "디저트 카페")를 반드시 함께 적으세요.
-9. menuIcon에는 해당 음식 모습에 어울리는 이모지 1개를 넣으세요.
+   - 디저트: 카페·베이커리·달달한 디저트 (소금빵, 젤라토, 케이크, 빙수, 브런치 카페 등)
+4. 인원·동행 조건: ${partyRuleText}
+5. 시간대 조건: ${mealTimeRuleText}
+6. 식사 스타일 조건: ${mealStyleRuleText}
+7. 1인 예산 조건: ${priceRuleText}
+8. 프랜차이즈 조건: ${franchiseRuleText}
+9. 3개 슬롯 역할을 반드시 구분하세요:
+   - 슬롯 1: "취향 직격" (좋아하는 음식, 인원·시간대·스타일·예산 조건에 가장 맞는 안전픽)
+   - 슬롯 2: "연관 취향 발견" (사용자가 직접 고르진 않았지만, 확장된 연관 음식군 [${relatedTastes.join(', ') || '다양한 인기 장르'}] 중에서 현재 인원·시간대·스타일 조건에 잘 맞는 새로운 발견 메뉴)
+   - 슬롯 3: "트렌드·시즌" (${month}월 계절감 및 현재 인원·스타일에 맞는 인기 트렌드 메뉴)
+10. mapKeyword는 네이버 지역 검색에서 실제 식당이 잘 검색되는 1~2단어 핵심 명사(예: "고기 무한리필", "감자 뇨끼", "쌀국수", "소금빵")로 적으세요.
+11. fallbackKeyword는 해당 동네에 mapKeyword 매장이 없을 때 1회 자동 재검색할 더 넓은 상위 장르 키워드(예: "감자 뇨끼" -> "파스타", "고기 무한리필" -> "고깃집", "젤라토" -> "디저트 카페")를 반드시 함께 적으세요.
+12. menuIcon에는 해당 음식 모습에 어울리는 이모지 1개를 넣으세요.
 
 출력 JSON 스키마:
 [
@@ -314,7 +411,7 @@ export async function POST(req: NextRequest) {
     "menuIcon": "🍜",
     "mapKeyword": "1차검색어",
     "fallbackKeyword": "상위대체검색어",
-    "reason": "취향·배고픔·예산·시간대를 반영한 1문장 추천 이유"
+    "reason": "인원·시간대·스타일·취향을 반영한 1문장 추천 이유"
   }
 ]`;
 
@@ -324,6 +421,9 @@ export async function POST(req: NextRequest) {
 좋아하는 음식(직접 입력 포함): ${allSoulFoods.join(', ') || '미지정'}
 자동 확장된 연관 음식 후보: ${relatedTastes.join(', ') || '없음'}
 절대 못 먹는 음식(직접 입력 포함): ${allDislikes.join(', ') || '없음'}
+인원·동행: ${partySize}
+식사 시간대: ${mealTime}
+식사 스타일: ${mealStyle}
 배고픔 단계: ${hunger}
 1인 한 끼 예산: ${hunger === '디저트' ? '디저트(예산 필터 미적용)' : priceRange}
 프랜차이즈 제외: ${excludeFranchise ? '예(개인·로컬 매장 우선)' : '아니오'}
@@ -437,6 +537,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({
       recommendations,
       topReviewed: topResult.places,
+      center: center ?? null,
       model,
       remainingToday: rate.remaining,
       verificationMeta: {
@@ -447,6 +548,9 @@ export async function POST(req: NextRequest) {
         appliedFilters: {
           excludeFranchise,
           priceRange: hunger === '디저트' ? '전체' : priceRange,
+          partySize,
+          mealTime,
+          mealStyle,
         },
         topFilterRelaxed: topResult.filterRelaxed,
       },
@@ -456,7 +560,10 @@ export async function POST(req: NextRequest) {
       err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
     if (isTimeout) {
       return NextResponse.json(
-        { error: '무료 AI 모델 응답이 지연되어 시간 초과되었습니다. 잠시 후 한 번 더 눌러 주세요.' },
+        {
+          error:
+            '무료 AI 모델 응답이 지연되어 시간 초과되었습니다. 잠시 후 한 번 더 눌러 주세요.',
+        },
         { status: 504 }
       );
     }
