@@ -449,6 +449,7 @@ export default function HomePage() {
   const [playTag, setPlayTag] = useState<string>('전체');
   const [playQuery, setPlayQuery] = useState<string>('');
   const [playShowAllRegion, setPlayShowAllRegion] = useState<boolean>(false);
+  const [selectedPlayId, setSelectedPlayId] = useState<string | null>(null);
 
   // 모바일 키보드 가림 방지용 상단 고정 입력 모달
   const [customModalMode, setCustomModalMode] = useState<'dislike' | 'soul' | null>(null);
@@ -730,6 +731,31 @@ export default function HomePage() {
     partySize,
   ]);
 
+  // 놀거리 탭 지도 핀 데이터
+  const playMapPlaces: PlaceItem[] = useMemo(
+    () =>
+      localCuratedPlays
+        .filter(({ place }) => isValidKoreaCoord(place.lat, place.lng))
+        .slice(0, 25)
+        .map(({ place, distanceMeters }, idx) => ({
+          id: place.sid,
+          title: place.name,
+          category: place.category || '놀거리',
+          genreBucket: place.tags[0] || '놀거리',
+          roadAddress: place.address,
+          address: place.address,
+          shortRoadAddress: place.address,
+          lat: place.lat,
+          lng: place.lng,
+          distanceMeters,
+          naverMapUrl: place.naverMapUrl,
+          verifiedBy: 'naver-4stage',
+          slotIndex: 0,
+          rankInSlot: idx + 1,
+        })),
+    [localCuratedPlays]
+  );
+
   const nearbyPlayCount = useMemo(() => {
     if (!profile?.neighborhood) return 0;
     const tokens = getAreaTokens(profile.neighborhood);
@@ -878,6 +904,7 @@ export default function HomePage() {
     setPlayTag('전체');
     setPlayQuery('');
     setPlayShowAllRegion(false);
+    setSelectedPlayId(null);
     setResultTab('curated');
     setHunger(null);
     setResults([]);
@@ -916,6 +943,7 @@ export default function HomePage() {
       setTopReviewed([]);
       setApiCenter(null);
       setSelectedPlaceId(null);
+      setSelectedPlayId(null);
       setSelectedGenre('전체');
       setHunger(null);
       setResultTab('curated');
@@ -2417,6 +2445,15 @@ export default function HomePage() {
             </span>
           </div>
 
+          {playMapPlaces.length > 0 && (
+            <NaverMap
+              places={playMapPlaces}
+              selectedPlaceId={selectedPlayId}
+              onSelectPlace={setSelectedPlayId}
+              mode="ai"
+            />
+          )}
+
           {localCuratedPlays.length === 0 ? (
             <div className="rounded-2xl border border-neutral-200 bg-white p-6 text-center shadow-sm">
               <p className="text-xs font-semibold text-neutral-600">해당 조건의 놀거리가 없어요.</p>
@@ -2437,10 +2474,18 @@ export default function HomePage() {
               {localCuratedPlays.slice(0, 40).map(({ place, distanceMeters }) => (
                 <article
                   key={place.sid}
-                  className="rounded-2xl border border-neutral-200 bg-white p-3.5 shadow-sm"
+                  className={`rounded-2xl border p-3.5 shadow-sm transition ${
+                    selectedPlayId === place.sid
+                      ? 'border-indigo-500 bg-indigo-50/40'
+                      : 'border-neutral-200 bg-white hover:border-neutral-300'
+                  }`}
                 >
                   <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0 flex-1">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedPlayId(place.sid)}
+                      className="min-w-0 flex-1 text-left"
+                    >
                       <div className="flex flex-wrap items-center gap-1">
                         {distanceMeters !== null && (
                           <span className="rounded bg-blue-100 px-1.5 py-0.5 text-[10px] font-extrabold text-blue-700">
@@ -2470,7 +2515,7 @@ export default function HomePage() {
                         </p>
                       )}
                       <p className="mt-1 truncate text-[11px] text-neutral-400">{place.address}</p>
-                    </div>
+                    </button>
 
                     <div className="flex shrink-0 flex-col gap-1">
                       <a
