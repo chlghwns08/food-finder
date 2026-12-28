@@ -3,7 +3,36 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import NaverMap from '@/components/NaverMap';
 import { expandRelatedTastes } from '@/lib/tasteExpander';
-import type { GenderOption, HungerLevel, PlaceItem, PriceRange, RecommendationSlot, SearchFilters, UserProfile } from '@/types/food';
+import type {
+  GenderOption,
+  HungerLevel,
+  PlaceItem,
+  PriceRange,
+  RecommendationSlot,
+  SearchFilters,
+  UserProfile,
+} from '@/types/food';
+
+interface CuratedPlace {
+  sid: string;
+  name: string;
+  type: '먹거리' | '놀거리';
+  category: string;
+  themes: string[];
+  tags: string[];
+  summary: string;
+  address: string;
+  lat: number;
+  lng: number;
+  naverMapUrl: string;
+  overlapCount: number;
+  memos: string[];
+  videoUrls: string[];
+}
+
+type MainTab = 'food' | 'play';
+type MealTime = '전체' | '점심' | '저녁';
+type MealStyle = '전체' | '가성비·무한리필' | '든든한 한끼' | '브런치·분위기' | '기념일·특별한날' | '타코·이색';
 
 const PROFILE_KEY = 'food_ai_profile_v3';
 const HISTORY_KEY = 'food_ai_recent_v3';
@@ -15,6 +44,50 @@ const PRICE_OPTIONS: { value: PriceRange; label: string }[] = [
   { value: '1~2만', label: '1~2만 원' },
   { value: '2만+', label: '2만 원+' },
 ];
+
+const MEAL_TIME_OPTIONS: { value: MealTime; label: string }[] = [
+  { value: '전체', label: '전체' },
+  { value: '점심', label: '☀️ 점심' },
+  { value: '저녁', label: '🌙 저녁' },
+];
+
+const MEAL_STYLE_OPTIONS: { value: MealStyle; label: string }[] = [
+  { value: '전체', label: '전체' },
+  { value: '가성비·무한리필', label: '🔥 가성비·무한리필' },
+  { value: '든든한 한끼', label: '🍚 든든한 한끼' },
+  { value: '브런치·분위기', label: '🥐 브런치·분위기' },
+  { value: '기념일·특별한날', label: '🥂 기념일·특별한날' },
+  { value: '타코·이색', label: '🌮 타코·이색' },
+];
+
+const PLAY_TAG_OPTIONS = [
+  { value: '전체', label: '전체' },
+  { value: '이색 체험', label: '✨ 이색 체험' },
+  { value: '프라이빗 데이트', label: '🔒 프라이빗 데이트' },
+  { value: '찜질방', label: '♨️ 찜질방' },
+  { value: '영화관', label: '🎬 영화관' },
+  { value: '전시·박물관', label: '🖼️ 전시·박물관' },
+  { value: '테마파크·놀거리', label: '🎢 테마파크·놀거리' },
+];
+
+// 주요 동네명 -> 주소 매칭용 연관 키워드
+const AREA_ALIAS_MAP: Record<string, string[]> = {
+  노량진: ['노량진', '동작'],
+  강남역: ['강남', '역삼', '서초'],
+  강남: ['강남', '역삼', '신사', '청담', '삼성'],
+  잠실새내: ['잠실', '송파', '신천'],
+  잠실: ['잠실', '송파', '석촌'],
+  성수동: ['성수', '성동', '서울숲'],
+  성수: ['성수', '성동', '서울숲'],
+  홍대입구: ['홍대', '마포', '서교', '연남', '합정', '상수'],
+  홍대: ['홍대', '마포', '서교', '연남', '합정'],
+  구의동: ['구의', '광진', '건대', '자양'],
+  건대: ['건대', '광진', '화양', '자양', '구의'],
+  이태원: ['이태원', '용산', '한남'],
+  명동: ['명동', '중구', '을지로'],
+  여의도: ['여의도', '영등포'],
+  신촌: ['신촌', '서대문', '창천'],
+};
 
 const DEFAULT_FILTERS: SearchFilters = {
   excludeFranchise: true,
@@ -84,12 +157,42 @@ const SLOT_BADGE_STYLES = [
   'bg-amber-50 text-amber-700 border-amber-200',
 ];
 
+function getAreaTokens(area: string): string[] {
+  const clean = area.trim();
+  if (!clean) return [];
+  const stripped = clean.replace(/(역|동|구|시)$/, '');
+  const aliases = AREA_ALIAS_MAP[clean] || AREA_ALIAS_MAP[stripped] || [];
+  return Array.from(new Set([clean, stripped, ...aliases].filter((t) => t.length >= 2)));
+}
+
+function normalizeName(name: string): string {
+  return name.replace(/\s+/g, '').toLowerCase();
+}
+
 export default function HomePage() {
   const [hydrated, setHydrated] = useState(false);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [draft, setDraft] = useState<UserProfile>(DEFAULT_PROFILE);
   const [editingSurvey, setEditingSurvey] = useState(false);
   const [step, setStep] = useState(1);
+
+  // 상단 메인 탭 (먹거리 / 놀거리)
+  const [mainTab, setMainTab] = useState<MainTab>('food');
+
+  // 큐레이션 데이터 (public/curated_places_clean.json)
+  const [curatedPlaces, setCuratedPlaces] = useState<CuratedPlace[]>([]);
+  const [curatedLoaded, setCuratedLoaded] = useState(false);
+  const [curatedOnlyMode, setCuratedOnlyMode] = useState(false);
+  const [showAllCuratedFood, setShowAllCuratedFood] = useState(false);
+
+  // 상황별 필터 (시간대 / 식사 스타일)
+  const [mealTime, setMealTime] = useState<MealTime>('전체');
+  const [mealStyle, setMealStyle] = useState<MealStyle>('전체');
+
+  // 놀거리 탭 필터
+  const [playTag, setPlayTag] = useState<string>('전체');
+  const [playQuery, setPlayQuery] = useState<string>('');
+  const [playShowAllRegion, setPlayShowAllRegion] = useState<boolean>(false);
 
   // 모바일 키보드 가림 방지용 상단 고정 입력 모달
   const [customModalMode, setCustomModalMode] = useState<'dislike' | 'soul' | null>(null);
@@ -149,11 +252,124 @@ export default function HomePage() {
     setHydrated(true);
   }, []);
 
+  // 큐레이션 JSON 로드
+  useEffect(() => {
+    let mounted = true;
+    fetch('/curated_places_clean.json')
+      .then((res) => (res.ok ? res.json() : []))
+      .then((data: CuratedPlace[]) => {
+        if (mounted && Array.isArray(data)) {
+          setCuratedPlaces(data);
+        }
+      })
+      .catch(() => {
+        // 파일 미존재 시 조용히 무시
+      })
+      .finally(() => {
+        if (mounted) setCuratedLoaded(true);
+      });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
   useEffect(() => {
     if (customModalMode) {
       setTimeout(() => modalInputRef.current?.focus(), 60);
     }
   }, [customModalMode]);
+
+  // 큐레이션 이름 매칭용 맵 (AI/리뷰 결과에 배지 병합)
+  const curatedFoodNameMap = useMemo(() => {
+    const map = new Map<string, CuratedPlace>();
+    curatedPlaces.forEach((p) => {
+      if (p.type === '먹거리') {
+        map.set(normalizeName(p.name), p);
+      }
+    });
+    return map;
+  }, [curatedPlaces]);
+
+  // 현재 동네 기준 큐레이션 먹거리 필터링
+  const localCuratedFoods = useMemo(() => {
+    if (!profile?.neighborhood) return [];
+    const tokens = getAreaTokens(profile.neighborhood);
+    const foods = curatedPlaces.filter((p) => {
+      if (p.type !== '먹거리') return false;
+      const addrText = `${p.address} ${p.name}`;
+      if (tokens.length > 0 && !tokens.some((t) => addrText.includes(t))) {
+        return false;
+      }
+
+      const blob = `${p.name} ${p.category} ${p.tags.join(' ')} ${p.summary}`;
+
+      // 시간대 필터
+      if (mealTime === '점심') {
+        if (p.tags.includes('술집·바') && !p.tags.includes('식당·맛집')) return false;
+      } else if (mealTime === '저녁') {
+        if (p.tags.includes('카페·디저트') && !p.tags.includes('식당·맛집') && !p.tags.includes('술집·바')) {
+          return false;
+        }
+      }
+
+      // 스타일 필터
+      if (mealStyle === '가성비·무한리필') {
+        if (!/(무한리필|가성비|국밥|분식|돈까스|돈가스|백반|기사식당|노포|제육|칼국수)/.test(blob)) {
+          return false;
+        }
+      } else if (mealStyle === '든든한 한끼') {
+        if (!/(한식|국밥|고기|삼겹살|갈비|돈가스|돈까스|백반|찌개|중식|라멘|식당·맛집)/.test(blob)) {
+          return false;
+        }
+      } else if (mealStyle === '브런치·분위기') {
+        if (!/(브런치|파스타|양식|카페|디저트|베이커리|와인|데이트)/.test(blob)) {
+          return false;
+        }
+      } else if (mealStyle === '기념일·특별한날') {
+        if (!p.tags.includes('기념일·특별한날') && !/(오마카세|파인다이닝|스테이크|기념일)/.test(blob)) {
+          return false;
+        }
+      } else if (mealStyle === '타코·이색') {
+        if (!p.tags.includes('타코 맛집') && !p.tags.includes('이색 장소') && !/(타코|멕시칸|이색)/.test(blob)) {
+          return false;
+        }
+      }
+
+      return true;
+    });
+
+    return foods.sort((a, b) => (b.overlapCount || 1) - (a.overlapCount || 1));
+  }, [curatedPlaces, profile?.neighborhood, mealTime, mealStyle]);
+
+  // 현재 동네(또는 검색어) 기준 큐레이션 놀거리 필터링
+  const localCuratedPlays = useMemo(() => {
+    const searchTarget = playQuery.trim() || (playShowAllRegion ? '' : profile?.neighborhood || '');
+    const tokens = getAreaTokens(searchTarget);
+
+    const plays = curatedPlaces.filter((p) => {
+      if (p.type !== '놀거리') return false;
+      if (playTag !== '전체' && !p.tags.includes(playTag)) return false;
+
+      if (tokens.length > 0) {
+        const hay = `${p.address} ${p.name} ${p.summary} ${p.tags.join(' ')}`;
+        if (!tokens.some((t) => hay.includes(t))) return false;
+      }
+      return true;
+    });
+
+    return plays.sort((a, b) => (b.overlapCount || 1) - (a.overlapCount || 1));
+  }, [curatedPlaces, profile?.neighborhood, playQuery, playTag, playShowAllRegion]);
+
+  // 먹거리 탭 하단 배너용 동네 근처 놀거리 수
+  const nearbyPlayCount = useMemo(() => {
+    if (!profile?.neighborhood) return 0;
+    const tokens = getAreaTokens(profile.neighborhood);
+    return curatedPlaces.filter((p) => {
+      if (p.type !== '놀거리') return false;
+      const hay = `${p.address} ${p.name}`;
+      return tokens.some((t) => hay.includes(t));
+    }).length;
+  }, [curatedPlaces, profile?.neighborhood]);
 
   const aiPlaces: PlaceItem[] = useMemo(
     () => results.flatMap((slot) => slot.places),
@@ -265,6 +481,32 @@ export default function HomePage() {
     });
   };
 
+  // 원클릭 전체 초기화
+  const handleResetAll = () => {
+    setFilters(DEFAULT_FILTERS);
+    try {
+      localStorage.setItem(FILTERS_KEY, JSON.stringify(DEFAULT_FILTERS));
+    } catch {
+      // 무시
+    }
+    setMealTime('전체');
+    setMealStyle('전체');
+    setCuratedOnlyMode(false);
+    setShowAllCuratedFood(false);
+    setPlayTag('전체');
+    setPlayQuery('');
+    setPlayShowAllRegion(false);
+    setHunger(null);
+    setResults([]);
+    setTopReviewed([]);
+    setSelectedPlaceId(null);
+    setSelectedGenre('전체');
+    setError(null);
+    setTopFilterRelaxed(null);
+    setLastSearchedFilters(null);
+    setProfileUpdatedNotice('조건과 검색 결과를 초기화했어요.');
+  };
+
   const finishOnboarding = () => {
     if (!draft.neighborhood.trim()) {
       setStep(1);
@@ -295,6 +537,7 @@ export default function HomePage() {
       setBlogResearchActive(false);
       setTopFilterRelaxed(null);
       setLastSearchedFilters(null);
+      setShowAllCuratedFood(false);
       setProfileUpdatedNotice(
         `${finalProfile.neighborhood} 기준으로 취향이 반영되었어요. 아래에서 오늘 조건과 배고픔 단계를 선택해 주세요.`
       );
@@ -342,7 +585,14 @@ export default function HomePage() {
       const res = await fetch('/api/recommend', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ profile, hunger: level, recentMenus, filters: activeFilters }),
+        body: JSON.stringify({
+          profile,
+          hunger: level,
+          recentMenus,
+          filters: activeFilters,
+          mealTime,
+          mealStyle,
+        }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || '추천 요청에 실패했습니다.');
@@ -410,7 +660,7 @@ export default function HomePage() {
               이번 질문은<br />딱 한 번만 합니다.
             </h1>
             <p className="mt-2 text-sm text-neutral-500">
-              음식 먹을 동네와 기본 정보만 입력하면 실제 반경 내 검증된 맛집만 찾아드려요.
+              음식 먹을 동네와 기본 정보만 입력하면 실제 반경 내 검증된 맛집과 놀거리를 찾아드려요.
             </p>
 
             <div className="mt-6 space-y-6 rounded-2xl border border-neutral-200 bg-white p-5 shadow-sm">
@@ -839,9 +1089,13 @@ export default function HomePage() {
       (lastSearchedFilters.excludeFranchise !== filters.excludeFranchise ||
         lastSearchedFilters.priceRange !== filters.priceRange)
   );
+  const visibleCuratedFoods = showAllCuratedFood
+    ? localCuratedFoods
+    : localCuratedFoods.slice(0, 6);
 
   return (
-    <main className="mx-auto max-w-md px-5 py-7 pb-14">
+    <main className="mx-auto max-w-md px-5 py-6 pb-16">
+      {/* 공통 헤더: 동네 + 초기화 + 취향 수정 */}
       <header className="flex items-start justify-between gap-2">
         <div>
           <button
@@ -852,29 +1106,51 @@ export default function HomePage() {
             📍 {profile.neighborhood}
           </button>
           <h1 className="mt-1.5 text-xl font-extrabold tracking-tight">
-            지금 얼마나 배고프세요?
+            {mainTab === 'food' ? '지금 얼마나 배고프세요?' : `${profile.neighborhood} 놀거리 찾기`}
           </h1>
         </div>
-        <button
-          type="button"
-          onClick={() => openEditorAt(1)}
-          className="rounded-lg border border-neutral-200 bg-white px-3 py-1.5 text-xs font-semibold text-neutral-600 hover:bg-neutral-100"
-        >
-          취향 수정
-        </button>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={handleResetAll}
+            className="rounded-lg border border-neutral-200 bg-neutral-50 px-2.5 py-1.5 text-xs font-semibold text-neutral-600 hover:bg-neutral-100"
+          >
+            ↺ 초기화
+          </button>
+          <button
+            type="button"
+            onClick={() => openEditorAt(1)}
+            className="rounded-lg border border-neutral-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-neutral-600 hover:bg-neutral-100"
+          >
+            취향 수정
+          </button>
+        </div>
       </header>
 
-      <div className="mt-3 flex flex-wrap gap-1.5 text-[11px]">
-        {allSoulFoods.slice(0, 4).map((food) => (
-          <span key={food} className="rounded-full bg-emerald-50 px-2 py-0.5 font-medium text-emerald-700">
-            ❤️ {food}
-          </span>
-        ))}
-        {allDislikes.slice(0, 3).map((item) => (
-          <span key={item} className="rounded-full bg-red-50 px-2 py-0.5 font-medium text-red-600">
-            🚫 {item}
-          </span>
-        ))}
+      {/* 상단 메인 2탭: 먹거리 / 놀거리 */}
+      <div className="mt-4 grid grid-cols-2 gap-1.5 rounded-2xl border border-neutral-200 bg-neutral-100 p-1">
+        <button
+          type="button"
+          onClick={() => setMainTab('food')}
+          className={`rounded-xl py-2.5 text-xs font-extrabold transition ${
+            mainTab === 'food'
+              ? 'bg-white text-neutral-900 shadow-sm'
+              : 'text-neutral-500 hover:text-neutral-800'
+          }`}
+        >
+          🍽️ 먹거리
+        </button>
+        <button
+          type="button"
+          onClick={() => setMainTab('play')}
+          className={`rounded-xl py-2.5 text-xs font-extrabold transition ${
+            mainTab === 'play'
+              ? 'bg-white text-indigo-700 shadow-sm'
+              : 'text-neutral-500 hover:text-neutral-800'
+          }`}
+        >
+          🎡 놀거리 {nearbyPlayCount > 0 ? `(${nearbyPlayCount})` : ''}
+        </button>
       </div>
 
       {profileUpdatedNotice && (
@@ -883,446 +1159,840 @@ export default function HomePage() {
         </div>
       )}
 
-      {/* 오늘 조건 바: 1인 한 끼 가격대 + 프랜차이즈 제외 */}
-      <section className="mt-4 rounded-2xl border border-neutral-200 bg-white p-3.5 shadow-sm">
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-extrabold text-neutral-800">💰 1인 한 끼 예산</span>
-          <span className="text-[10px] text-neutral-400">
-            {hunger === '디저트' ? '디저트 단계는 예산 필터 미적용' : '업종·메뉴 추정 기준'}
-          </span>
-        </div>
-        <div className="mt-2 grid grid-cols-4 gap-1.5">
-          {PRICE_OPTIONS.map(({ value, label }) => {
-            const active = filters.priceRange === value;
-            return (
-              <button
-                key={value}
-                type="button"
-                disabled={loading}
-                onClick={() => updateFilters({ priceRange: value })}
-                className={`rounded-xl border py-2 text-[11px] font-bold transition ${
-                  active
-                    ? 'border-neutral-900 bg-neutral-900 text-white shadow-sm'
-                    : 'border-neutral-200 bg-neutral-50 text-neutral-700 hover:border-neutral-400'
-                }`}
+      {/* ==================== 탭 1: 먹거리 ==================== */}
+      {mainTab === 'food' && (
+        <>
+          <div className="mt-3 flex flex-wrap gap-1.5 text-[11px]">
+            {allSoulFoods.slice(0, 4).map((food) => (
+              <span
+                key={food}
+                className="rounded-full bg-emerald-50 px-2 py-0.5 font-medium text-emerald-700"
               >
-                {label}
-              </button>
-            );
-          })}
-        </div>
-
-        <div className="mt-3 flex items-center justify-between gap-2 border-t border-neutral-100 pt-2.5">
-          <div>
-            <p className="text-xs font-extrabold text-neutral-800">🏪 프랜차이즈 제외</p>
-            <p className="text-[10px] text-neutral-400">
-              지점명·주요 체인점 제외 (동네 본점은 유지)
-            </p>
+                ❤️ {food}
+              </span>
+            ))}
+            {allDislikes.slice(0, 3).map((item) => (
+              <span
+                key={item}
+                className="rounded-full bg-red-50 px-2 py-0.5 font-medium text-red-600"
+              >
+                🚫 {item}
+              </span>
+            ))}
           </div>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={filters.excludeFranchise}
-            disabled={loading}
-            onClick={() => updateFilters({ excludeFranchise: !filters.excludeFranchise })}
-            className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition ${
-              filters.excludeFranchise ? 'bg-emerald-600' : 'bg-neutral-300'
-            }`}
-          >
-            <span
-              className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition ${
-                filters.excludeFranchise ? 'translate-x-6' : 'translate-x-1'
-              }`}
-            />
-          </button>
-        </div>
-      </section>
 
-      <div className="mt-3.5 grid grid-cols-5 gap-1.5">
-        {HUNGER_LEVELS.map(({ value, emoji, desc }) => (
-          <button
-            key={value}
-            type="button"
-            disabled={loading}
-            onClick={() => requestRecommendation(value)}
-            className={`flex flex-col items-center justify-center rounded-xl border px-1 py-2.5 transition ${
-              hunger === value
-                ? 'border-emerald-600 bg-emerald-600 text-white shadow-sm'
-                : 'border-neutral-200 bg-white text-neutral-800 hover:border-emerald-400'
-            }`}
-          >
-            <span className="text-base">{emoji}</span>
-            <span className="mt-0.5 text-xs font-bold">{value}</span>
-            <span
-              className={`mt-0.5 text-[10px] ${
-                hunger === value ? 'text-emerald-100' : 'text-neutral-400'
-              }`}
-            >
-              {desc}
-            </span>
-          </button>
-        ))}
-      </div>
-
-      {filtersDirty && hunger && (
-        <button
-          type="button"
-          onClick={() => requestRecommendation(hunger)}
-          className="mt-3 w-full rounded-xl bg-emerald-600 py-3 text-xs font-extrabold text-white shadow-sm transition hover:bg-emerald-700"
-        >
-          🔄 바뀐 조건으로 다시 추천받기 ({hunger} · {filters.priceRange}
-          {filters.excludeFranchise ? ' · 프랜차이즈 제외' : ''})
-        </button>
-      )}
-
-      {remainingToday !== null && (
-        <p className="mt-2.5 text-right text-[11px] text-neutral-400">
-          오늘 남은 무료 추천 횟수: {remainingToday}회
-        </p>
-      )}
-
-      {loading && (
-        <div className="mt-8 rounded-2xl border border-neutral-200 bg-white p-7 text-center shadow-sm">
-          <div className="mx-auto h-7 w-7 animate-spin rounded-full border-2 border-emerald-600 border-t-transparent" />
-          <p className="mt-3 text-sm font-bold text-neutral-800">
-            {profile.neighborhood} AI 추천 &amp; 리뷰 많은 순 동시 조회 중...
-          </p>
-          <p className="mt-1 text-xs text-neutral-500">
-            반경·주소·카테고리 4중 검증을 거쳐 실제 영업 매장만 추려내고 있어요
-          </p>
-        </div>
-      )}
-
-      {error && (
-        <div className="mt-6 rounded-xl border border-red-200 bg-red-50 p-4 text-xs font-medium text-red-700">
-          {error}
-        </div>
-      )}
-
-      {!loading && hasAnyResults && (
-        <div className="mt-5 space-y-4">
-          {/* 현재 결과에 적용된 조건 표시 */}
-          {lastSearchedFilters &&
-            (lastSearchedFilters.excludeFranchise ||
-              (lastSearchedFilters.priceRange !== '전체' && hunger !== '디저트')) && (
-              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                {lastSearchedFilters.excludeFranchise && (
-                  <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 font-bold text-emerald-700">
-                    ✓ 프랜차이즈 제외 적용
-                  </span>
-                )}
-                {lastSearchedFilters.priceRange !== '전체' && hunger !== '디저트' && (
-                  <span className="rounded-full border border-neutral-200 bg-white px-2.5 py-0.5 font-semibold text-neutral-600">
-                    💰 1인 {lastSearchedFilters.priceRange} 추정 (업종·메뉴 기준)
-                  </span>
-                )}
+          {/* 오늘 조건 바: 시간대 + 스타일 + 1인 가격대 + 프랜차이즈 제외 */}
+          <section className="mt-4 space-y-3 rounded-2xl border border-neutral-200 bg-white p-3.5 shadow-sm">
+            {/* 시간대 */}
+            <div>
+              <span className="text-xs font-extrabold text-neutral-800">⏰ 시간대</span>
+              <div className="mt-1.5 grid grid-cols-3 gap-1.5">
+                {MEAL_TIME_OPTIONS.map(({ value, label }) => (
+                  <button
+                    key={value}
+                    type="button"
+                    disabled={loading}
+                    onClick={() => setMealTime(value)}
+                    className={`rounded-xl border py-1.5 text-[11px] font-bold transition ${
+                      mealTime === value
+                        ? 'border-emerald-600 bg-emerald-600 text-white shadow-sm'
+                        : 'border-neutral-200 bg-neutral-50 text-neutral-700 hover:border-neutral-400'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
               </div>
-            )}
+            </div>
 
-          {/* 2가지 보기 카테고리 전환 탭 */}
-          <div className="grid grid-cols-2 gap-1.5 rounded-2xl border border-neutral-200 bg-neutral-100 p-1">
-            <button
-              type="button"
-              onClick={() => switchTab('ai')}
-              className={`rounded-xl py-2.5 text-xs font-extrabold transition ${
-                activeTab === 'ai'
-                  ? 'bg-white text-emerald-700 shadow-sm'
-                  : 'text-neutral-500 hover:text-neutral-800'
-              }`}
-            >
-              ✨ AI 자료조사 추천 ({results.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => switchTab('top')}
-              className={`rounded-xl py-2.5 text-xs font-extrabold transition ${
-                activeTab === 'top'
-                  ? 'bg-white text-rose-600 shadow-sm'
-                  : 'text-neutral-500 hover:text-neutral-800'
-              }`}
-            >
-              🔥 리뷰 많은 순 TOP ({topReviewed.length})
-            </button>
-          </div>
+            {/* 식사 스타일 */}
+            <div className="border-t border-neutral-100 pt-2.5">
+              <span className="text-xs font-extrabold text-neutral-800">✨ 오늘 식사 스타일</span>
+              <div className="mt-1.5 flex flex-wrap gap-1.5">
+                {MEAL_STYLE_OPTIONS.map(({ value, label }) => (
+                  <button
+                    key={value}
+                    type="button"
+                    disabled={loading}
+                    onClick={() => setMealStyle(value)}
+                    className={`rounded-full border px-2.5 py-1 text-[11px] font-bold transition ${
+                      mealStyle === value
+                        ? 'border-neutral-900 bg-neutral-900 text-white shadow-sm'
+                        : 'border-neutral-200 bg-neutral-50 text-neutral-700 hover:border-neutral-400'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
 
-          {activeMapPlaces.length > 0 && (
-            <NaverMap
-              places={activeMapPlaces}
-              selectedPlaceId={selectedPlaceId}
-              onSelectPlace={setSelectedPlaceId}
-              mode={activeTab}
-            />
-          )}
-
-          {/* 탭 1: AI 자료조사 맞춤 추천 */}
-          {activeTab === 'ai' && (
-            <div className="space-y-4">
-              {results.map((rec, slotIdx) => (
-                <article
-                  key={`${rec.slot}-${rec.menuName}`}
-                  className="rounded-2xl border border-neutral-200 bg-white p-4 shadow-sm"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span
-                      className={`inline-block rounded-full border px-2.5 py-0.5 text-[11px] font-bold ${
-                        SLOT_BADGE_STYLES[slotIdx % SLOT_BADGE_STYLES.length]
+            {/* 1인 한 끼 예산 */}
+            <div className="border-t border-neutral-100 pt-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-extrabold text-neutral-800">💰 1인 한 끼 예산</span>
+                <span className="text-[10px] text-neutral-400">
+                  {hunger === '디저트' ? '디저트 단계는 예산 필터 미적용' : '업종·메뉴 추정 기준'}
+                </span>
+              </div>
+              <div className="mt-1.5 grid grid-cols-4 gap-1.5">
+                {PRICE_OPTIONS.map(({ value, label }) => {
+                  const active = filters.priceRange === value;
+                  return (
+                    <button
+                      key={value}
+                      type="button"
+                      disabled={loading}
+                      onClick={() => updateFilters({ priceRange: value })}
+                      className={`rounded-xl border py-2 text-[11px] font-bold transition ${
+                        active
+                          ? 'border-neutral-900 bg-neutral-900 text-white shadow-sm'
+                          : 'border-neutral-200 bg-neutral-50 text-neutral-700 hover:border-neutral-400'
                       }`}
                     >
-                      {rec.slot}
-                    </span>
-                    <span className="text-[11px] text-neutral-400">검색어: {rec.usedKeyword}</span>
-                  </div>
-
-                  <h2 className="mt-2 flex items-center gap-2 text-lg font-extrabold text-neutral-900">
-                    <span className="text-2xl">{rec.menuIcon || '🍽️'}</span>
-                    <span>{rec.menuName}</span>
-                  </h2>
-                  <p className="mt-1 text-xs leading-relaxed text-neutral-600">{rec.reason}</p>
-
-                  {rec.fallbackTriggered && (
-                    <p className="mt-2 rounded-lg bg-amber-50 px-2.5 py-1.5 text-[11px] font-medium text-amber-800">
-                      💡 {profile.neighborhood} 반경 내 &lsquo;{rec.mapKeyword}&rsquo; 매장이 없어 &lsquo;{rec.usedKeyword}&rsquo;(으)로 자동 재검색했어요.
-                    </p>
-                  )}
-
-                  {rec.filterRelaxed === 'price' && (
-                    <p className="mt-2 rounded-lg bg-neutral-100 px-2.5 py-1.5 text-[11px] font-medium text-neutral-600">
-                      ℹ️ 해당 메뉴는 선택하신 가격대 추정 매장이 적어 가격 필터만 완화해 보여드려요.
-                    </p>
-                  )}
-
-                  {rec.filterRelaxed === 'franchise' && (
-                    <p className="mt-2 rounded-lg bg-neutral-100 px-2.5 py-1.5 text-[11px] font-medium text-neutral-600">
-                      ℹ️ 반경 내 로컬 개인 매장이 적어 프랜차이즈 제외 필터를 일시 완화했어요.
-                    </p>
-                  )}
-
-                  <div className="mt-3 space-y-2.5 border-t border-neutral-100 pt-3">
-                    {rec.places.length === 0 ? (
-                      <div className="rounded-xl border border-neutral-200 bg-neutral-50 p-3 text-center">
-                        <p className="text-xs text-neutral-600">
-                          현재 반경 내 검증된 매장이 적어 네이버 지도에서 직접 확인해 보세요.
-                        </p>
-                        <a
-                          href={rec.fallbackSearchUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="mt-2 inline-block w-full rounded-xl bg-[#03C75A] px-3 py-2.5 text-center text-xs font-bold text-white"
-                        >
-                          네이버 지도에서 {profile.neighborhood} {rec.usedKeyword} 맛집 보기 ↗
-                        </a>
-                      </div>
-                    ) : (
-                      rec.places.map((place) => (
-                        <div
-                          key={place.id}
-                          className={`rounded-xl border p-3 transition ${
-                            selectedPlaceId === place.id
-                              ? 'border-emerald-500 bg-emerald-50/50'
-                              : 'border-neutral-100 bg-neutral-50 hover:border-neutral-300'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <button
-                              type="button"
-                              onClick={() => setSelectedPlaceId(place.id)}
-                              className="min-w-0 flex-1 text-left"
-                            >
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span className="rounded bg-neutral-200 px-1.5 py-0.5 text-[10px] font-bold text-neutral-700">
-                                  리뷰순 #{place.rankInSlot}
-                                </span>
-                                <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700">
-                                  {place.verifiedBy === 'naver+kakao' ? '네이버+카카오 검증' : '4중 검증'}
-                                  {place.distanceMeters !== null ? ` · ${place.distanceMeters}m` : ''}
-                                </span>
-                              </div>
-                              <p className="mt-1 truncate text-sm font-bold text-neutral-900">
-                                {place.title}
-                              </p>
-                              <p className="mt-0.5 truncate text-[11px] text-neutral-500">
-                                {place.roadAddress}
-                              </p>
-                            </button>
-
-                            <a
-                              href={place.naverMapUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="shrink-0 rounded-lg bg-[#03C75A] px-3 py-2 text-[11px] font-bold text-white hover:opacity-90"
-                            >
-                              네이버 지도 ↗
-                            </a>
-                          </div>
-
-                          {/* 실제 네이버 블로그 후기 자료조사 요약 (블로그 API 활성화 시 자동 표시) */}
-                          {(place.researchNote || (place.reviewSnippets && place.reviewSnippets.length > 0)) && (
-                            <div className="mt-2.5 rounded-lg border border-emerald-200/70 bg-white px-2.5 py-2 text-[11px]">
-                              {place.researchNote && (
-                                <p className="font-semibold text-neutral-800">
-                                  📝 {place.researchNote}
-                                </p>
-                              )}
-                              {place.reviewSnippets && place.reviewSnippets.length > 0 && (
-                                <div className="mt-1 flex flex-wrap gap-2">
-                                  {place.reviewSnippets.slice(0, 2).map((snip, sIdx) => (
-                                    <a
-                                      key={snip.link}
-                                      href={snip.link}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      className="font-medium text-emerald-700 underline underline-offset-2 hover:text-emerald-900"
-                                    >
-                                      블로그 후기 {sIdx + 1} ↗
-                                    </a>
-                                  ))}
-                                </div>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      ))
-                    )}
-                  </div>
-                </article>
-              ))}
-
-              {!blogResearchActive && (
-                <p className="rounded-xl border border-neutral-200 bg-white px-3.5 py-2.5 text-[11px] leading-relaxed text-neutral-500">
-                  💡 <strong>실제 후기 요약까지 보고 싶다면?</strong> 네이버 클라우드 <span className="font-semibold text-neutral-700">NAVER API HUB &gt; food-search &gt; 변경</span>에서 <span className="font-semibold text-emerald-700">블로그</span>만 체크 추가하면(무료) 매장별 블로그 후기 1줄 요약이 자동으로 켜집니다.
-                </p>
-              )}
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
-          )}
 
-          {/* 탭 2: 동네 리뷰 많은 순 TOP */}
-          {activeTab === 'top' && (
-            <section className="rounded-2xl border border-neutral-200 bg-white p-4 shadow-sm">
+            {/* 프랜차이즈 제외 + 큐레이션만 보기 */}
+            <div className="space-y-2.5 border-t border-neutral-100 pt-2.5">
               <div className="flex items-center justify-between gap-2">
                 <div>
-                  <h2 className="text-base font-extrabold text-neutral-900">
-                    🔥 {profile.neighborhood} 리뷰 많은 순 TOP
+                  <p className="text-xs font-extrabold text-neutral-800">🏪 프랜차이즈 제외</p>
+                  <p className="text-[10px] text-neutral-400">
+                    지점명·주요 체인점 제외 (동네 본점은 유지)
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={filters.excludeFranchise}
+                  disabled={loading}
+                  onClick={() => updateFilters({ excludeFranchise: !filters.excludeFranchise })}
+                  className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition ${
+                    filters.excludeFranchise ? 'bg-emerald-600' : 'bg-neutral-300'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition ${
+                      filters.excludeFranchise ? 'translate-x-6' : 'translate-x-1'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <p className="text-xs font-extrabold text-neutral-800">⭐ 큐레이션 맛집만 보기</p>
+                  <p className="text-[10px] text-neutral-400">
+                    검증된 큐레이션 리스트({localCuratedFoods.length}곳)만 집중해서 보기
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={curatedOnlyMode}
+                  onClick={() => setCuratedOnlyMode((v) => !v)}
+                  className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition ${
+                    curatedOnlyMode ? 'bg-amber-500' : 'bg-neutral-300'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition ${
+                      curatedOnlyMode ? 'translate-x-6' : 'translate-x-1'
+                    }`}
+                  />
+                </button>
+              </div>
+            </div>
+          </section>
+
+          {/* 이 동네 큐레이션 맛집 섹션 (즉시 노출) */}
+          {curatedLoaded && localCuratedFoods.length > 0 && (
+            <section className="mt-4 rounded-2xl border border-amber-200 bg-amber-50/40 p-4 shadow-sm">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-extrabold text-neutral-900">
+                    ⭐ {profile.neighborhood} 큐레이션 맛집 ({localCuratedFoods.length})
                   </h2>
                   <p className="mt-0.5 text-[11px] text-neutral-500">
-                    &lsquo;{hunger}&rsquo; 단계 기준 · 반경 내 4중 검증 · 못 먹는 음식 자동 제외
+                    선택한 시간대·스타일에 맞는 검증 리스트
                   </p>
                 </div>
               </div>
 
-              {topFilterRelaxed === 'price' && (
-                <p className="mt-2.5 rounded-lg bg-neutral-100 px-2.5 py-1.5 text-[11px] font-medium text-neutral-600">
-                  ℹ️ 선택하신 가격대에 해당하는 매장이 적어 가격 필터를 완화해 보여드려요.
-                </p>
+              <div className="mt-3 space-y-2.5">
+                {visibleCuratedFoods.map((place) => (
+                  <div
+                    key={place.sid}
+                    className="rounded-xl border border-amber-200/80 bg-white p-3 shadow-sm"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1">
+                          {place.overlapCount >= 2 && (
+                            <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-extrabold text-rose-700">
+                              🔥 {place.overlapCount}회 추천
+                            </span>
+                          )}
+                          {place.tags.slice(0, 3).map((tag) => (
+                            <span
+                              key={tag}
+                              className="rounded bg-amber-100/80 px-1.5 py-0.5 text-[10px] font-bold text-amber-800"
+                            >
+                              #{tag}
+                            </span>
+                          ))}
+                        </div>
+                        <p className="mt-1 truncate text-sm font-bold text-neutral-900">
+                          {place.name}
+                        </p>
+                        {place.summary && (
+                          <p className="mt-0.5 text-[11px] leading-snug text-neutral-700">
+                            {place.summary}
+                          </p>
+                        )}
+                        <p className="mt-0.5 truncate text-[10px] text-neutral-400">
+                          {place.address}
+                        </p>
+                      </div>
+
+                      <div className="flex shrink-0 flex-col gap-1">
+                        <a
+                          href={place.naverMapUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="rounded-lg bg-[#03C75A] px-2.5 py-1.5 text-center text-[11px] font-bold text-white hover:opacity-90"
+                        >
+                          네이버 지도 ↗
+                        </a>
+                        {place.videoUrls && place.videoUrls.length > 0 && (
+                          <a
+                            href={place.videoUrls[0]}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="rounded-lg border border-neutral-200 bg-neutral-50 px-2.5 py-1 text-center text-[10px] font-bold text-neutral-700 hover:bg-neutral-100"
+                          >
+                            🎬 영상 보기
+                          </a>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {localCuratedFoods.length > 6 && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllCuratedFood((v) => !v)}
+                  className="mt-3 w-full rounded-xl border border-amber-300 bg-white py-2 text-xs font-bold text-amber-800 hover:bg-amber-50"
+                >
+                  {showAllCuratedFood
+                    ? '접기 ▲'
+                    : `큐레이션 맛집 ${localCuratedFoods.length - 6}곳 더 보기 ▼`}
+                </button>
               )}
-              {topFilterRelaxed === 'franchise' && (
-                <p className="mt-2.5 rounded-lg bg-neutral-100 px-2.5 py-1.5 text-[11px] font-medium text-neutral-600">
-                  ℹ️ 반경 내 로컬 매장이 적어 프랜차이즈 제외 필터를 일시 완화했어요.
+            </section>
+          )}
+
+          {/* 배고픔 단계 선택 (AI + 리뷰 검색) */}
+          {!curatedOnlyMode && (
+            <>
+              <div className="mt-4 grid grid-cols-5 gap-1.5">
+                {HUNGER_LEVELS.map(({ value, emoji, desc }) => (
+                  <button
+                    key={value}
+                    type="button"
+                    disabled={loading}
+                    onClick={() => requestRecommendation(value)}
+                    className={`flex flex-col items-center justify-center rounded-xl border px-1 py-2.5 transition ${
+                      hunger === value
+                        ? 'border-emerald-600 bg-emerald-600 text-white shadow-sm'
+                        : 'border-neutral-200 bg-white text-neutral-800 hover:border-emerald-400'
+                    }`}
+                  >
+                    <span className="text-base">{emoji}</span>
+                    <span className="mt-0.5 text-xs font-bold">{value}</span>
+                    <span
+                      className={`mt-0.5 text-[10px] ${
+                        hunger === value ? 'text-emerald-100' : 'text-neutral-400'
+                      }`}
+                    >
+                      {desc}
+                    </span>
+                  </button>
+                ))}
+              </div>
+
+              {filtersDirty && hunger && (
+                <button
+                  type="button"
+                  onClick={() => requestRecommendation(hunger)}
+                  className="mt-3 w-full rounded-xl bg-emerald-600 py-3 text-xs font-extrabold text-white shadow-sm transition hover:bg-emerald-700"
+                >
+                  🔄 바뀐 조건으로 다시 추천받기 ({hunger} · {filters.priceRange}
+                  {filters.excludeFranchise ? ' · 프랜차이즈 제외' : ''})
+                </button>
+              )}
+
+              {remainingToday !== null && (
+                <p className="mt-2.5 text-right text-[11px] text-neutral-400">
+                  오늘 남은 무료 추천 횟수: {remainingToday}회
                 </p>
               )}
 
-              {/* 장르 필터 칩 */}
-              {availableGenres.length > 2 && (
-                <div className="mt-3 flex flex-wrap gap-1.5">
-                  {availableGenres.map((genre) => (
-                    <button
-                      key={genre}
-                      type="button"
-                      onClick={() => {
-                        setSelectedGenre(genre);
-                        const nextList =
-                          genre === '전체'
-                            ? topReviewed
-                            : topReviewed.filter((p) => p.genreBucket === genre);
-                        setSelectedPlaceId(nextList[0]?.id || null);
-                      }}
-                      className={`rounded-full border px-2.5 py-1 text-[11px] font-bold transition ${
-                        selectedGenre === genre
-                          ? 'border-rose-600 bg-rose-600 text-white'
-                          : 'border-neutral-200 bg-neutral-50 text-neutral-600 hover:border-neutral-400'
-                      }`}
-                    >
-                      {genre}
-                    </button>
-                  ))}
+              {loading && (
+                <div className="mt-8 rounded-2xl border border-neutral-200 bg-white p-7 text-center shadow-sm">
+                  <div className="mx-auto h-7 w-7 animate-spin rounded-full border-2 border-emerald-600 border-t-transparent" />
+                  <p className="mt-3 text-sm font-bold text-neutral-800">
+                    {profile.neighborhood} AI 추천 &amp; 리뷰 많은 순 동시 조회 중...
+                  </p>
+                  <p className="mt-1 text-xs text-neutral-500">
+                    반경·주소·카테고리 4중 검증을 거쳐 실제 영업 매장만 추려내고 있어요
+                  </p>
                 </div>
               )}
 
-              <div className="mt-3 space-y-2 border-t border-neutral-100 pt-3">
-                {filteredTopPlaces.length === 0 ? (
-                  <div className="rounded-xl border border-neutral-200 bg-neutral-50 p-4 text-center">
-                    <p className="text-xs text-neutral-600">
-                      선택한 조건의 검증된 매장이 없습니다. 네이버 지도에서 직접 둘러보세요.
-                    </p>
-                    <a
-                      href={`https://map.naver.com/p/search/${encodeURIComponent(
-                        `${profile.neighborhood} 맛집`
-                      )}`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="mt-2 inline-block w-full rounded-xl bg-[#03C75A] px-3 py-2.5 text-xs font-bold text-white"
-                    >
-                      네이버 지도에서 {profile.neighborhood} 맛집 보기 ↗
-                    </a>
-                  </div>
-                ) : (
-                  filteredTopPlaces.map((place, idx) => (
-                    <div
-                      key={place.id}
-                      className={`flex items-center justify-between gap-2 rounded-xl border p-3 transition ${
-                        selectedPlaceId === place.id
-                          ? 'border-rose-500 bg-rose-50/40'
-                          : 'border-neutral-100 bg-neutral-50 hover:border-neutral-300'
+              {error && (
+                <div className="mt-6 rounded-xl border border-red-200 bg-red-50 p-4 text-xs font-medium text-red-700">
+                  {error}
+                </div>
+              )}
+
+              {!loading && hasAnyResults && (
+                <div className="mt-5 space-y-4">
+                  {lastSearchedFilters &&
+                    (lastSearchedFilters.excludeFranchise ||
+                      (lastSearchedFilters.priceRange !== '전체' && hunger !== '디저트')) && (
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                        {lastSearchedFilters.excludeFranchise && (
+                          <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 font-bold text-emerald-700">
+                            ✓ 프랜차이즈 제외 적용
+                          </span>
+                        )}
+                        {lastSearchedFilters.priceRange !== '전체' && hunger !== '디저트' && (
+                          <span className="rounded-full border border-neutral-200 bg-white px-2.5 py-0.5 font-semibold text-neutral-600">
+                            💰 1인 {lastSearchedFilters.priceRange} 추정 (업종·메뉴 기준)
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                  {/* 2가지 보기 카테고리 전환 탭 */}
+                  <div className="grid grid-cols-2 gap-1.5 rounded-2xl border border-neutral-200 bg-neutral-100 p-1">
+                    <button
+                      type="button"
+                      onClick={() => switchTab('ai')}
+                      className={`rounded-xl py-2.5 text-xs font-extrabold transition ${
+                        activeTab === 'ai'
+                          ? 'bg-white text-emerald-700 shadow-sm'
+                          : 'text-neutral-500 hover:text-neutral-800'
                       }`}
                     >
-                      <button
-                        type="button"
-                        onClick={() => setSelectedPlaceId(place.id)}
-                        className="min-w-0 flex-1 text-left"
-                      >
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span
-                            className={`rounded px-1.5 py-0.5 text-[10px] font-extrabold ${
-                              idx < 3
-                                ? 'bg-rose-600 text-white'
-                                : 'bg-neutral-200 text-neutral-700'
-                            }`}
-                          >
-                            #{idx + 1}
-                          </span>
-                          {place.genreBucket && (
-                            <span className="rounded bg-neutral-200/80 px-1.5 py-0.5 text-[10px] font-bold text-neutral-700">
-                              {place.genreBucket}
-                            </span>
-                          )}
-                          {place.distanceMeters !== null && (
-                            <span className="text-[10px] font-semibold text-emerald-700">
-                              {place.distanceMeters}m
-                            </span>
-                          )}
-                        </div>
-                        <p className="mt-1 truncate text-sm font-bold text-neutral-900">
-                          {place.title}
-                        </p>
-                        <p className="mt-0.5 truncate text-[11px] text-neutral-500">
-                          {place.roadAddress}
-                        </p>
-                      </button>
+                      ✨ AI 자료조사 추천 ({results.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => switchTab('top')}
+                      className={`rounded-xl py-2.5 text-xs font-extrabold transition ${
+                        activeTab === 'top'
+                          ? 'bg-white text-rose-600 shadow-sm'
+                          : 'text-neutral-500 hover:text-neutral-800'
+                      }`}
+                    >
+                      🔥 리뷰 많은 순 TOP ({topReviewed.length})
+                    </button>
+                  </div>
 
+                  {activeMapPlaces.length > 0 && (
+                    <NaverMap
+                      places={activeMapPlaces}
+                      selectedPlaceId={selectedPlaceId}
+                      onSelectPlace={setSelectedPlaceId}
+                      mode={activeTab}
+                    />
+                  )}
+
+                  {/* 탭 1: AI 자료조사 맞춤 추천 */}
+                  {activeTab === 'ai' && (
+                    <div className="space-y-4">
+                      {results.map((rec, slotIdx) => (
+                        <article
+                          key={`${rec.slot}-${rec.menuName}`}
+                          className="rounded-2xl border border-neutral-200 bg-white p-4 shadow-sm"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span
+                              className={`inline-block rounded-full border px-2.5 py-0.5 text-[11px] font-bold ${
+                                SLOT_BADGE_STYLES[slotIdx % SLOT_BADGE_STYLES.length]
+                              }`}
+                            >
+                              {rec.slot}
+                            </span>
+                            <span className="text-[11px] text-neutral-400">
+                              검색어: {rec.usedKeyword}
+                            </span>
+                          </div>
+
+                          <h2 className="mt-2 flex items-center gap-2 text-lg font-extrabold text-neutral-900">
+                            <span className="text-2xl">{rec.menuIcon || '🍽️'}</span>
+                            <span>{rec.menuName}</span>
+                          </h2>
+                          <p className="mt-1 text-xs leading-relaxed text-neutral-600">
+                            {rec.reason}
+                          </p>
+
+                          {rec.fallbackTriggered && (
+                            <p className="mt-2 rounded-lg bg-amber-50 px-2.5 py-1.5 text-[11px] font-medium text-amber-800">
+                              💡 {profile.neighborhood} 반경 내 &lsquo;{rec.mapKeyword}&rsquo; 매장이 없어 &lsquo;{rec.usedKeyword}&rsquo;(으)로 자동 재검색했어요.
+                            </p>
+                          )}
+
+                          {rec.filterRelaxed === 'price' && (
+                            <p className="mt-2 rounded-lg bg-neutral-100 px-2.5 py-1.5 text-[11px] font-medium text-neutral-600">
+                              ℹ️ 해당 메뉴는 선택하신 가격대 추정 매장이 적어 가격 필터만 완화해 보여드려요.
+                            </p>
+                          )}
+
+                          {rec.filterRelaxed === 'franchise' && (
+                            <p className="mt-2 rounded-lg bg-neutral-100 px-2.5 py-1.5 text-[11px] font-medium text-neutral-600">
+                              ℹ️ 반경 내 로컬 개인 매장이 적어 프랜차이즈 제외 필터를 일시 완화했어요.
+                            </p>
+                          )}
+
+                          <div className="mt-3 space-y-2.5 border-t border-neutral-100 pt-3">
+                            {rec.places.length === 0 ? (
+                              <div className="rounded-xl border border-neutral-200 bg-neutral-50 p-3 text-center">
+                                <p className="text-xs text-neutral-600">
+                                  현재 반경 내 검증된 매장이 적어 네이버 지도에서 직접 확인해 보세요.
+                                </p>
+                                <a
+                                  href={rec.fallbackSearchUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="mt-2 inline-block w-full rounded-xl bg-[#03C75A] px-3 py-2.5 text-center text-xs font-bold text-white"
+                                >
+                                  네이버 지도에서 {profile.neighborhood} {rec.usedKeyword} 맛집 보기 ↗
+                                </a>
+                              </div>
+                            ) : (
+                              rec.places.map((place) => {
+                                const curatedMatch = curatedFoodNameMap.get(
+                                  normalizeName(place.title)
+                                );
+                                return (
+                                  <div
+                                    key={place.id}
+                                    className={`rounded-xl border p-3 transition ${
+                                      selectedPlaceId === place.id
+                                        ? 'border-emerald-500 bg-emerald-50/50'
+                                        : 'border-neutral-100 bg-neutral-50 hover:border-neutral-300'
+                                    }`}
+                                  >
+                                    <div className="flex items-center justify-between gap-2">
+                                      <button
+                                        type="button"
+                                        onClick={() => setSelectedPlaceId(place.id)}
+                                        className="min-w-0 flex-1 text-left"
+                                      >
+                                        <div className="flex flex-wrap items-center gap-1.5">
+                                          <span className="rounded bg-neutral-200 px-1.5 py-0.5 text-[10px] font-bold text-neutral-700">
+                                            리뷰순 #{place.rankInSlot}
+                                          </span>
+                                          <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700">
+                                            {place.verifiedBy === 'naver+kakao'
+                                              ? '네이버+카카오 검증'
+                                              : '4중 검증'}
+                                            {place.distanceMeters !== null
+                                              ? ` · ${place.distanceMeters}m`
+                                              : ''}
+                                          </span>
+                                          {curatedMatch && (
+                                            <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-extrabold text-amber-800">
+                                              ⭐ 큐레이션 추천
+                                            </span>
+                                          )}
+                                        </div>
+                                        <p className="mt-1 truncate text-sm font-bold text-neutral-900">
+                                          {place.title}
+                                        </p>
+                                        <p className="mt-0.5 truncate text-[11px] text-neutral-500">
+                                          {place.roadAddress}
+                                        </p>
+                                        {curatedMatch?.summary && (
+                                          <p className="mt-1 text-[11px] font-medium text-amber-900">
+                                            ⭐ {curatedMatch.summary}
+                                          </p>
+                                        )}
+                                      </button>
+
+                                      <a
+                                        href={place.naverMapUrl}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="shrink-0 rounded-lg bg-[#03C75A] px-3 py-2 text-[11px] font-bold text-white hover:opacity-90"
+                                      >
+                                        네이버 지도 ↗
+                                      </a>
+                                    </div>
+
+                                    {(place.researchNote ||
+                                      (place.reviewSnippets && place.reviewSnippets.length > 0)) && (
+                                      <div className="mt-2.5 rounded-lg border border-emerald-200/70 bg-white px-2.5 py-2 text-[11px]">
+                                        {place.researchNote && (
+                                          <p className="font-semibold text-neutral-800">
+                                            📝 {place.researchNote}
+                                          </p>
+                                        )}
+                                        {place.reviewSnippets && place.reviewSnippets.length > 0 && (
+                                          <div className="mt-1 flex flex-wrap gap-2">
+                                            {place.reviewSnippets.slice(0, 2).map((snip, sIdx) => (
+                                              <a
+                                                key={snip.link}
+                                                href={snip.link}
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                                className="font-medium text-emerald-700 underline underline-offset-2 hover:text-emerald-900"
+                                              >
+                                                블로그 후기 {sIdx + 1} ↗
+                                              </a>
+                                            ))}
+                                          </div>
+                                        )}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })
+                            )}
+                          </div>
+                        </article>
+                      ))}
+
+                      {!blogResearchActive && (
+                        <p className="rounded-xl border border-neutral-200 bg-white px-3.5 py-2.5 text-[11px] leading-relaxed text-neutral-500">
+                          💡 <strong>실제 후기 요약까지 보고 싶다면?</strong> 네이버 클라우드{' '}
+                          <span className="font-semibold text-neutral-700">
+                            NAVER API HUB &gt; food-search &gt; 변경
+                          </span>
+                          에서{' '}
+                          <span className="font-semibold text-emerald-700">블로그</span>만 체크
+                          추가하면(무료) 매장별 블로그 후기 1줄 요약이 자동으로 켜집니다.
+                        </p>
+                      )}
+                    </div>
+                  )}
+
+                  {/* 탭 2: 동네 리뷰 많은 순 TOP */}
+                  {activeTab === 'top' && (
+                    <section className="rounded-2xl border border-neutral-200 bg-white p-4 shadow-sm">
+                      <div className="flex items-center justify-between gap-2">
+                        <div>
+                          <h2 className="text-base font-extrabold text-neutral-900">
+                            🔥 {profile.neighborhood} 리뷰 많은 순 TOP
+                          </h2>
+                          <p className="mt-0.5 text-[11px] text-neutral-500">
+                            &lsquo;{hunger}&rsquo; 단계 기준 · 반경 내 4중 검증 · 못 먹는 음식 자동
+                            제외
+                          </p>
+                        </div>
+                      </div>
+
+                      {topFilterRelaxed === 'price' && (
+                        <p className="mt-2.5 rounded-lg bg-neutral-100 px-2.5 py-1.5 text-[11px] font-medium text-neutral-600">
+                          ℹ️ 선택하신 가격대에 해당하는 매장이 적어 가격 필터를 완화해 보여드려요.
+                        </p>
+                      )}
+                      {topFilterRelaxed === 'franchise' && (
+                        <p className="mt-2.5 rounded-lg bg-neutral-100 px-2.5 py-1.5 text-[11px] font-medium text-neutral-600">
+                          ℹ️ 반경 내 로컬 매장이 적어 프랜차이즈 제외 필터를 일시 완화했어요.
+                        </p>
+                      )}
+
+                      {availableGenres.length > 2 && (
+                        <div className="mt-3 flex flex-wrap gap-1.5">
+                          {availableGenres.map((genre) => (
+                            <button
+                              key={genre}
+                              type="button"
+                              onClick={() => {
+                                setSelectedGenre(genre);
+                                const nextList =
+                                  genre === '전체'
+                                    ? topReviewed
+                                    : topReviewed.filter((p) => p.genreBucket === genre);
+                                setSelectedPlaceId(nextList[0]?.id || null);
+                              }}
+                              className={`rounded-full border px-2.5 py-1 text-[11px] font-bold transition ${
+                                selectedGenre === genre
+                                  ? 'border-rose-600 bg-rose-600 text-white'
+                                  : 'border-neutral-200 bg-neutral-50 text-neutral-600 hover:border-neutral-400'
+                              }`}
+                            >
+                              {genre}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="mt-3 space-y-2 border-t border-neutral-100 pt-3">
+                        {filteredTopPlaces.length === 0 ? (
+                          <div className="rounded-xl border border-neutral-200 bg-neutral-50 p-4 text-center">
+                            <p className="text-xs text-neutral-600">
+                              선택한 조건의 검증된 매장이 없습니다. 네이버 지도에서 직접 둘러보세요.
+                            </p>
+                            <a
+                              href={`https://map.naver.com/p/search/${encodeURIComponent(
+                                `${profile.neighborhood} 맛집`
+                              )}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="mt-2 inline-block w-full rounded-xl bg-[#03C75A] px-3 py-2.5 text-xs font-bold text-white"
+                            >
+                              네이버 지도에서 {profile.neighborhood} 맛집 보기 ↗
+                            </a>
+                          </div>
+                        ) : (
+                          filteredTopPlaces.map((place, idx) => {
+                            const curatedMatch = curatedFoodNameMap.get(normalizeName(place.title));
+                            return (
+                              <div
+                                key={place.id}
+                                className={`flex items-center justify-between gap-2 rounded-xl border p-3 transition ${
+                                  selectedPlaceId === place.id
+                                    ? 'border-rose-500 bg-rose-50/40'
+                                    : 'border-neutral-100 bg-neutral-50 hover:border-neutral-300'
+                                }`}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedPlaceId(place.id)}
+                                  className="min-w-0 flex-1 text-left"
+                                >
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span
+                                      className={`rounded px-1.5 py-0.5 text-[10px] font-extrabold ${
+                                        idx < 3
+                                          ? 'bg-rose-600 text-white'
+                                          : 'bg-neutral-200 text-neutral-700'
+                                      }`}
+                                    >
+                                      #{idx + 1}
+                                    </span>
+                                    {place.genreBucket && (
+                                      <span className="rounded bg-neutral-200/80 px-1.5 py-0.5 text-[10px] font-bold text-neutral-700">
+                                        {place.genreBucket}
+                                      </span>
+                                    )}
+                                    {place.distanceMeters !== null && (
+                                      <span className="text-[10px] font-semibold text-emerald-700">
+                                        {place.distanceMeters}m
+                                      </span>
+                                    )}
+                                    {curatedMatch && (
+                                      <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-extrabold text-amber-800">
+                                        ⭐ 큐레이션
+                                      </span>
+                                    )}
+                                  </div>
+                                  <p className="mt-1 truncate text-sm font-bold text-neutral-900">
+                                    {place.title}
+                                  </p>
+                                  <p className="mt-0.5 truncate text-[11px] text-neutral-500">
+                                    {place.roadAddress}
+                                  </p>
+                                </button>
+
+                                <a
+                                  href={place.naverMapUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="shrink-0 rounded-lg bg-[#03C75A] px-3 py-2 text-[11px] font-bold text-white hover:opacity-90"
+                                >
+                                  네이버 지도 ↗
+                                </a>
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+                    </section>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+
+          {/* 먹거리 -> 놀거리 코스 연결 배너 */}
+          {nearbyPlayCount > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setPlayQuery('');
+                setPlayShowAllRegion(false);
+                setMainTab('play');
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              className="mt-5 flex w-full items-center justify-between rounded-2xl border border-indigo-200 bg-indigo-50 px-4 py-3.5 text-left transition hover:bg-indigo-100"
+            >
+              <div>
+                <p className="text-xs font-extrabold text-indigo-900">
+                  🎡 밥 먹고 뭐 하지? {profile.neighborhood} 근처 놀거리 {nearbyPlayCount}곳
+                </p>
+                <p className="mt-0.5 text-[11px] text-indigo-600">
+                  이색 체험 · 프라이빗 데이트 · 전시 · 찜질방 바로 보기
+                </p>
+              </div>
+              <span className="text-sm font-extrabold text-indigo-700">→</span>
+            </button>
+          )}
+        </>
+      )}
+
+      {/* ==================== 탭 2: 놀거리 ==================== */}
+      {mainTab === 'play' && (
+        <section className="mt-4 space-y-4">
+          <div className="rounded-2xl border border-neutral-200 bg-white p-3.5 shadow-sm">
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={playQuery}
+                onChange={(e) => {
+                  setPlayQuery(e.target.value);
+                  setPlayShowAllRegion(false);
+                }}
+                placeholder={`지역·키워드 검색 (기본: ${profile.neighborhood})`}
+                className="flex-1 rounded-xl border border-neutral-300 px-3 py-2 text-xs font-medium outline-none focus:border-indigo-500"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  setPlayQuery('');
+                  setPlayShowAllRegion((v) => !v);
+                }}
+                className={`shrink-0 rounded-xl border px-3 py-2 text-[11px] font-bold transition ${
+                  playShowAllRegion
+                    ? 'border-indigo-600 bg-indigo-600 text-white'
+                    : 'border-neutral-200 bg-neutral-50 text-neutral-700 hover:bg-neutral-100'
+                }`}
+              >
+                {playShowAllRegion ? '전국 보는 중' : '전국 전체'}
+              </button>
+            </div>
+
+            <div className="mt-3 flex flex-wrap gap-1.5">
+              {PLAY_TAG_OPTIONS.map(({ value, label }) => (
+                <button
+                  key={value}
+                  type="button"
+                  onClick={() => setPlayTag(value)}
+                  className={`rounded-full border px-2.5 py-1 text-[11px] font-bold transition ${
+                    playTag === value
+                      ? 'border-indigo-600 bg-indigo-600 text-white shadow-sm'
+                      : 'border-neutral-200 bg-neutral-50 text-neutral-700 hover:border-neutral-400'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between px-1 text-xs font-bold text-neutral-600">
+            <span>
+              {playQuery.trim()
+                ? `'${playQuery.trim()}' 검색 결과`
+                : playShowAllRegion
+                  ? '전국 큐레이션 놀거리'
+                  : `${profile.neighborhood} 주변 놀거리`}{' '}
+              ({localCuratedPlays.length}곳)
+            </span>
+          </div>
+
+          {localCuratedPlays.length === 0 ? (
+            <div className="rounded-2xl border border-neutral-200 bg-white p-6 text-center shadow-sm">
+              <p className="text-xs font-semibold text-neutral-600">
+                해당 조건의 놀거리가 없어요.
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setPlayQuery('');
+                  setPlayTag('전체');
+                  setPlayShowAllRegion(true);
+                }}
+                className="mt-3 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-bold text-white hover:bg-indigo-700"
+              >
+                전국 놀거리 전체 보기
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {localCuratedPlays.slice(0, 40).map((place) => (
+                <article
+                  key={place.sid}
+                  className="rounded-2xl border border-neutral-200 bg-white p-3.5 shadow-sm"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1">
+                        {place.overlapCount >= 2 && (
+                          <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-extrabold text-rose-700">
+                            🔥 {place.overlapCount}회 추천
+                          </span>
+                        )}
+                        {place.tags.slice(0, 3).map((tag) => (
+                          <span
+                            key={tag}
+                            className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-bold text-indigo-700"
+                          >
+                            #{tag}
+                          </span>
+                        ))}
+                      </div>
+                      <h3 className="mt-1 truncate text-sm font-extrabold text-neutral-900">
+                        {place.name}
+                      </h3>
+                      {place.summary && (
+                        <p className="mt-0.5 text-xs leading-snug text-neutral-700">
+                          {place.summary}
+                        </p>
+                      )}
+                      <p className="mt-1 truncate text-[11px] text-neutral-400">
+                        {place.address}
+                      </p>
+                    </div>
+
+                    <div className="flex shrink-0 flex-col gap-1">
                       <a
                         href={place.naverMapUrl}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="shrink-0 rounded-lg bg-[#03C75A] px-3 py-2 text-[11px] font-bold text-white hover:opacity-90"
+                        className="rounded-lg bg-[#03C75A] px-2.5 py-1.5 text-center text-[11px] font-bold text-white hover:opacity-90"
                       >
                         네이버 지도 ↗
                       </a>
+                      {place.videoUrls && place.videoUrls.length > 0 && (
+                        <a
+                          href={place.videoUrls[0]}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="rounded-lg border border-neutral-200 bg-neutral-50 px-2.5 py-1 text-center text-[10px] font-bold text-neutral-700 hover:bg-neutral-100"
+                        >
+                          🎬 영상 보기
+                        </a>
+                      )}
                     </div>
-                  ))
-                )}
-              </div>
-            </section>
+                  </div>
+                </article>
+              ))}
+            </div>
           )}
-        </div>
+        </section>
       )}
     </main>
   );
