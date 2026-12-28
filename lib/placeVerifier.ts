@@ -7,7 +7,7 @@ export interface NaverRawPlace {
   roadAddress?: string;
   mapx?: string;
   mapy?: string;
-  _sources?: ('random' | 'comment' | 'dong')[];
+  _sources?: ('random' | 'comment' | 'road' | 'dong')[];
   _bestRank?: number;
 }
 
@@ -27,6 +27,8 @@ export interface NeighborhoodCenter {
   gu: string;
   dong: string;
   source: 'kakao' | 'naver' | 'inferred';
+  nearbyRoads?: string[];
+  nearbyDongs?: string[];
 }
 
 export interface CandidateFilterOptions {
@@ -34,6 +36,7 @@ export interface CandidateFilterOptions {
   priceRange?: PriceRange;
   hunger?: HungerLevel;
   sortMode?: 'balanced' | 'review';
+  excludeCafe?: boolean;
 }
 
 const FOOD_CATEGORY_WHITELIST = [
@@ -114,7 +117,7 @@ const NON_BRANCH_JEOM_SUFFIX =
 const EXPLICIT_BRANCH_SUFFIX =
   /(역점|직영점|가맹점|분점|지점|\d+호점|타워점|몰점|센터점|스퀘어점|플라자점|아울렛점|캠퍼스점|터미널점|공항점|구청점|시청점|광장점)$/;
 
-// ~1만 원 이하 제외 업종 ('일식당'은 저가 돈가스·덮밥·라멘 오탐이 많아 제외)
+// ~1만 원 이하 제외 업종 ('일식당'은 저가 돈가스·덮밥·라멘 오탐 방지를 위해 제외)
 const PRICE_UNDER_10K_EXCLUDE = [
   '오마카세', '파인다이닝', '코스요리', '한우', '소고기구이', '양갈비', '양꼬치',
   '스테이크', '랍스터', '킹크랩', '대게', '장어', '참치', '횟집', '회센터',
@@ -145,13 +148,15 @@ const DISLIKE_STORE_TOKENS: Record<string, string[]> = {
   '마늘/파/생양파': ['마늘', '파닭'],
 };
 
-const LANDMARK_SUFFIX_REGEX =
-  /(대|대학교|공원|시장|사거리|오거리|삼거리|타워|몰|센터|병원|구청|시청|마을|길|로|빌딩|캠퍼스|광장|터미널|학교)$/;
+const SKIP_STATION_PROBE_REGEX =
+  /(역|동|구|읍|면|리|가|사거리|오거리|삼거리|시장|타워|몰|빌딩)$/;
 
-// 네이버 API 동시 호출 제한 (QPS 초과로 인한 조용한 429 누락 방지)
+const TIGHT_BORDER_RADIUS = 800;
+
+// 네이버 API 동시 호출 제한 및 429 재시도
 let activeNaverRequests = 0;
 const naverRequestQueue: (() => void)[] = [];
-const MAX_NAVER_CONCURRENCY = 5;
+const MAX_NAVER_CONCURRENCY = 4;
 
 async function withNaverConcurrency<T>(task: () => Promise<T>): Promise<T> {
   if (activeNaverRequests >= MAX_NAVER_CONCURRENCY) {
@@ -166,6 +171,8 @@ async function withNaverConcurrency<T>(task: () => Promise<T>): Promise<T> {
     if (next) next();
   }
 }
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export function stripHtmlTags(raw: string): string {
   return raw
@@ -301,9 +308,9 @@ export function classifyGenreBucket(category: string, fallback = '기타'): stri
   if (/(카페|디저트|베이커리|제과|빵|도넛|빙수|아이스크림|커피)/.test(c)) return '카페/디저트';
   if (/(분식|떡볶이|김밥|샌드위치|샐러드|포케|브런치|패스트푸드|햄버거|도시락)/.test(c)) return '분식/간편';
   if (/(일식|초밥|스시|라멘|우동|돈가스|돈까스|이자카야|소바|덮밥)/.test(c)) return '일식';
-  if (/(중식|중국|마라|양꼬치|딤섬|짜장|짬뽕)/.test(c)) return '중식';
+  if (/(중식|중국|마라|양꼬치|딤섬|짜장|짬뽕|만두)/.test(c)) return '중식';
   if (/(양식|이탈리아|파스타|피자|스테이크|멕시코|타코|프랑스|스페인)/.test(c)) return '양식';
-  if (/(한식|국밥|고기|육류|찌개|전골|백반|국수|냉면|칼국수|족발|보쌈|닭|삼겹살|죽)/.test(c)) return '한식';
+  if (/(한식|국밥|고기|육류|찌개|전골|백반|국수|냉면|칼국수|족발|보쌈|닭|삼겹살|죽|조개|해물)/.test(c)) return '한식';
   if (/(아시아|베트남|태국|인도|쌀국수|카레)/.test(c)) return '아시안';
   return fallback;
 }
@@ -336,11 +343,69 @@ export function extractGuAndDong(address: string): { gu: string; dong: string } 
   return { gu, dong };
 }
 
+function extractNearbyAreasFromItems(
+  items: NaverRawPlace[],
+  center: { lat: number; lng: number; dong?: string } | null,
+  maxDistMeters = 700
+): { roads: string[]; dongs: string[] } {
+  const roadCounts = new Map<string, number>();
+  const dongCounts = new Map<string, number>();
+
+  if (center?.dong && center.dong.length >= 2) {
+    dongCounts.set(center.dong, 1);
+  }
+
+  for (const it of items) {
+    const lat = Number(it.mapy) / 1e7;
+    const lng = Number(it.mapx) / 1e7;
+    if (center && Number.isFinite(lat) && Number.isFinite(lng) && lat > 33 && lng > 124) {
+      if (haversineMeters(center.lat, center.lng, lat, lng) > maxDistMeters) {
+        continue;
+      }
+    }
+
+    const roadToken = (it.roadAddress || '')
+      .split(/\s+/)
+      .find((t) => /(대로|로|길)$/.test(t));
+    if (roadToken) {
+      const parentRoad = roadToken.replace(/\d+길$/, '');
+      const normalizedRoad = /(대로|로|길)$/.test(parentRoad) ? parentRoad : roadToken;
+      if (normalizedRoad.length >= 2) {
+        roadCounts.set(normalizedRoad, (roadCounts.get(normalizedRoad) || 0) + 1);
+      }
+    }
+
+    const dongToken = (it.address || '')
+      .split(/\s+/)
+      .find((t) => /(동|읍|면|가)$/.test(t));
+    if (dongToken && dongToken.length >= 2) {
+      dongCounts.set(dongToken, (dongCounts.get(dongToken) || 0) + 1);
+    }
+  }
+
+  const roads = Array.from(roadCounts.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 3)
+    .map(([name]) => name);
+
+  const dongs = Array.from(dongCounts.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 3)
+    .map(([name]) => name);
+
+  return { roads, dongs };
+}
+
+/**
+ * 같은 구(gu)만으로 통과시키는 조건을 800m 이내로 제한해
+ * 1km 밖 다른 동네 대형 상권 유입을 차단합니다.
+ */
 export function matchesNeighborhoodAddress(
   roadAddress: string,
   address: string,
   neighborhood: string,
-  center: NeighborhoodCenter | null
+  center: NeighborhoodCenter | null,
+  distanceMeters: number | null = null
 ): boolean {
   const fullAddr = `${roadAddress} ${address}`.replace(/\s+/g, '');
   if (!fullAddr) return false;
@@ -354,8 +419,15 @@ export function matchesNeighborhoodAddress(
     if (center.dong && fullAddr.includes(center.dong.replace(/\d+동$/, '동'))) {
       return true;
     }
-    if (center.gu && fullAddr.includes(center.gu)) {
+    if (
+      center.nearbyDongs?.some(
+        (d) => d.length >= 2 && fullAddr.includes(d.replace(/\d+동$/, '동'))
+      )
+    ) {
       return true;
+    }
+    if (center.gu && fullAddr.includes(center.gu)) {
+      return distanceMeters === null || distanceMeters <= TIGHT_BORDER_RADIUS;
     }
   }
 
@@ -405,11 +477,8 @@ export function findMatchingKakaoPlace(
   return null;
 }
 
-/**
- * 다중 정렬(정확도순 + 리뷰순 + 행정동 보강) 결과를 중복 병합하며 출처 태그 유지
- */
 function mergeNaverRawLists(
-  taggedLists: { source: 'random' | 'comment' | 'dong'; items: NaverRawPlace[] }[]
+  taggedLists: { source: 'random' | 'comment' | 'road' | 'dong'; items: NaverRawPlace[] }[]
 ): NaverRawPlace[] {
   const map = new Map<string, NaverRawPlace>();
 
@@ -438,12 +507,12 @@ function mergeNaverRawLists(
 }
 
 /**
- * 거리 + 검색 출처(정확도/리뷰 교집합) 복합 점수 계산
- * 1km 밖 대형 상권이 300~600m 근거리 로컬 식당을 밀어내는 현상 방지
+ * 연속 거리 감쇠 + 출처 교집합 복합 점수
+ * 100m 멀어질 때마다 점수를 연속 차감해 원거리 대형 상권의 과쏠림을 방지합니다.
  */
 function computeCandidateScore(
   distanceMeters: number | null,
-  sources: ('random' | 'comment' | 'dong')[],
+  sources: ('random' | 'comment' | 'road' | 'dong')[],
   bestRank: number,
   isKakaoVerified: boolean,
   sortMode: 'balanced' | 'review'
@@ -452,26 +521,23 @@ function computeCandidateScore(
 
   if (distanceMeters !== null) {
     if (sortMode === 'balanced') {
-      if (distanceMeters <= 450) score += 50;
-      else if (distanceMeters <= 750) score += 32;
-      else if (distanceMeters <= 1000) score += 12;
-      else score -= 18;
+      // 100m: +54, 400m: +36, 800m: +12, 1200m: -12
+      score += Math.round(60 - distanceMeters * 0.06);
     } else {
-      // 리뷰 많은순 탭: 리뷰 가중치를 유지하되 1km 밖 대형 상권 과쏠림 완화
-      if (distanceMeters <= 550) score += 28;
-      else if (distanceMeters <= 850) score += 16;
-      else if (distanceMeters <= 1100) score += 4;
-      else score -= 12;
+      // 100m: +41, 400m: +27, 800m: +9, 1200m: -9
+      score += Math.round(45 - distanceMeters * 0.045);
     }
   }
 
   const hasRandom = sources.includes('random');
   const hasComment = sources.includes('comment');
+  const hasRoad = sources.includes('road');
   const hasDong = sources.includes('dong');
 
-  if (hasRandom && hasComment) score += 22;
-  if (sortMode === 'review' && hasComment) score += 18;
-  if (sortMode === 'balanced' && (hasRandom || hasDong)) score += 10;
+  if (hasRandom && hasComment) score += 20;
+  if (sortMode === 'review' && hasComment) score += 16;
+  if (hasRoad) score += sortMode === 'balanced' ? 12 : 10;
+  if (hasDong) score += 8;
 
   score += Math.max(0, 5 - bestRank) * 3;
   if (isKakaoVerified) score += 8;
@@ -485,7 +551,11 @@ export interface VerifyResult {
   verifiedMode: 'naver-4stage' | 'naver+kakao';
 }
 
-export function verifyNaverCandidates(
+interface InternalVerifyResult extends VerifyResult {
+  scoreMap: Map<string, number>;
+}
+
+function verifyNaverCandidatesWithScores(
   rawItems: NaverRawPlace[],
   center: NeighborhoodCenter | null,
   neighborhood: string,
@@ -494,12 +564,13 @@ export function verifyNaverCandidates(
   kakaoPlaces: KakaoRawPlace[] = [],
   allDislikes: string[] = [],
   filterOptions: CandidateFilterOptions = {}
-): VerifyResult {
+): InternalVerifyResult {
   const {
     excludeFranchise = false,
     priceRange = '전체',
     hunger,
     sortMode = 'balanced',
+    excludeCafe = false,
   } = filterOptions;
 
   const scored: { place: PlaceItem; score: number }[] = [];
@@ -514,7 +585,15 @@ export function verifyNaverCandidates(
     const lng = Number(item.mapx) / 1e7;
     const lat = Number(item.mapy) / 1e7;
 
-    if (!cleanTitle || !Number.isFinite(lat) || !Number.isFinite(lng) || lat < 33 || lat > 39 || lng < 124 || lng > 132) {
+    if (
+      !cleanTitle ||
+      !Number.isFinite(lat) ||
+      !Number.isFinite(lng) ||
+      lat < 33 ||
+      lat > 39 ||
+      lng < 124 ||
+      lng > 132
+    ) {
       filteredOutCount += 1;
       return;
     }
@@ -533,14 +612,27 @@ export function verifyNaverCandidates(
       }
     }
 
-    const addressOk = matchesNeighborhoodAddress(roadAddress, address, neighborhood, center);
-    const closeBoundaryException = distanceMeters !== null && distanceMeters <= 900;
+    const addressOk = matchesNeighborhoodAddress(
+      roadAddress,
+      address,
+      neighborhood,
+      center,
+      distanceMeters
+    );
+    const closeBoundaryException =
+      distanceMeters !== null && distanceMeters <= TIGHT_BORDER_RADIUS;
     if (!addressOk && !closeBoundaryException) {
       filteredOutCount += 1;
       return;
     }
 
     if (!isFoodOrCafeCategory(category, cleanTitle)) {
+      filteredOutCount += 1;
+      return;
+    }
+
+    const genreBucket = classifyGenreBucket(category);
+    if (excludeCafe && genreBucket === '카페/디저트') {
       filteredOutCount += 1;
       return;
     }
@@ -581,7 +673,7 @@ export function verifyNaverCandidates(
         id: `${slotIndex}-${scored.length}-${cleanTitle}`,
         title: cleanTitle,
         category: category || '음식점',
-        genreBucket: classifyGenreBucket(category),
+        genreBucket,
         roadAddress: roadAddress || address,
         address,
         shortRoadAddress,
@@ -604,18 +696,47 @@ export function verifyNaverCandidates(
     return da - db;
   });
 
-  const ranked = scored.map((entry, i) => ({
-    ...entry.place,
-    id: `${slotIndex}-${i}-${entry.place.title}`,
-    rankInSlot: i + 1,
-  }));
+  const scoreMap = new Map<string, number>();
+  const ranked = scored.map((entry, i) => {
+    const key = normalizeStoreName(entry.place.title) || entry.place.title;
+    scoreMap.set(key, entry.score);
+    return {
+      ...entry.place,
+      id: `${slotIndex}-${i}-${entry.place.title}`,
+      rankInSlot: i + 1,
+    };
+  });
   const hasKakao = ranked.some((p) => p.verifiedBy === 'naver+kakao');
 
   return {
     places: ranked,
     filteredOutCount,
     verifiedMode: hasKakao ? 'naver+kakao' : 'naver-4stage',
+    scoreMap,
   };
+}
+
+export function verifyNaverCandidates(
+  rawItems: NaverRawPlace[],
+  center: NeighborhoodCenter | null,
+  neighborhood: string,
+  slotIndex: number,
+  maxRadiusMeters = 1500,
+  kakaoPlaces: KakaoRawPlace[] = [],
+  allDislikes: string[] = [],
+  filterOptions: CandidateFilterOptions = {}
+): VerifyResult {
+  const { places, filteredOutCount, verifiedMode } = verifyNaverCandidatesWithScores(
+    rawItems,
+    center,
+    neighborhood,
+    slotIndex,
+    maxRadiusMeters,
+    kakaoPlaces,
+    allDislikes,
+    filterOptions
+  );
+  return { places, filteredOutCount, verifiedMode };
 }
 
 export async function fetchRawNaverLocal(
@@ -629,59 +750,59 @@ export async function fetchRawNaverLocal(
       query.trim()
     )}&display=5&start=1&sort=${sort}&format=json`;
 
-    const doFetch = () =>
-      fetch(url, {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const res = await fetch(url, {
         headers: {
           'X-NCP-APIGW-API-KEY-ID': clientId,
           'X-NCP-APIGW-API-KEY': clientSecret,
         },
         cache: 'no-store',
       });
-
-    let res = await doFetch();
-    if (res.status === 429) {
-      await new Promise((r) => setTimeout(r, 180));
-      res = await doFetch();
+      if (res.status === 429) {
+        await sleep(220 * (attempt + 1));
+        continue;
+      }
+      if (!res.ok) return [];
+      const data = await res.json();
+      return Array.isArray(data.items) ? data.items : [];
     }
-    if (!res.ok) return [];
-    const data = await res.json();
-    return Array.isArray(data.items) ? data.items : [];
+    return [];
   });
 }
 
-/**
- * 범용 다중 정렬 수집:
- * 1) 입력 장소 + 키워드 (정확도순 random: 바로 옆 골목·로컬 식당 발굴)
- * 2) 입력 장소 + 키워드 (리뷰순 comment: 검증된 인기 매장 확보)
- * 3) 좌표에서 추출된 행정동(dong) + 키워드 (정확도순: 랜드마크명 대신 동네명으로 등록된 식당 보강)
- */
 async function fetchExpandedNaverLocal(
   neighborhood: string,
   keyword: string,
   center: NeighborhoodCenter | null,
   clientId: string,
-  clientSecret: string,
-  includeDongQuery = true
+  clientSecret: string
 ): Promise<NaverRawPlace[]> {
   const baseQuery = `${neighborhood} ${keyword}`.trim();
-  const dong = center?.dong?.trim() || '';
-  const shouldQueryDong =
-    includeDongQuery &&
-    dong.length >= 2 &&
-    !neighborhood.includes(dong.replace(/\d+동$/, ''));
+  const autoRoads = (center?.nearbyRoads || []).slice(0, 3);
+  const autoDongs = (center?.nearbyDongs || [])
+    .filter((d) => d.length >= 2 && !neighborhood.includes(d.replace(/\d+동$/, '')))
+    .slice(0, 2);
 
-  const [randomItems, commentItems, dongItems] = await Promise.all([
+  const [randomItems, commentItems, roadLists, dongLists] = await Promise.all([
     fetchRawNaverLocal(baseQuery, clientId, clientSecret, 'random'),
     fetchRawNaverLocal(baseQuery, clientId, clientSecret, 'comment'),
-    shouldQueryDong
-      ? fetchRawNaverLocal(`${dong} ${keyword}`.trim(), clientId, clientSecret, 'random')
-      : Promise.resolve([]),
+    Promise.all(
+      autoRoads.map((road) =>
+        fetchRawNaverLocal(`${road} ${keyword}`.trim(), clientId, clientSecret, 'random')
+      )
+    ),
+    Promise.all(
+      autoDongs.map((dong) =>
+        fetchRawNaverLocal(`${dong} ${keyword}`.trim(), clientId, clientSecret, 'random')
+      )
+    ),
   ]);
 
   return mergeNaverRawLists([
     { source: 'random', items: randomItems },
     { source: 'comment', items: commentItems },
-    { source: 'dong', items: dongItems },
+    ...roadLists.map((items) => ({ source: 'road' as const, items })),
+    ...dongLists.map((items) => ({ source: 'dong' as const, items })),
   ]);
 }
 
@@ -768,6 +889,8 @@ export async function resolveNeighborhoodCenter(
   naverClientSecret: string,
   kakaoRestKey?: string
 ): Promise<NeighborhoodCenter | null> {
+  let resolved: NeighborhoodCenter | null = null;
+
   if (kakaoRestKey) {
     try {
       const res = await fetch(
@@ -784,7 +907,7 @@ export async function resolveNeighborhoodCenter(
         const first = data?.documents?.[0];
         if (first?.x && first?.y) {
           const { gu, dong } = extractGuAndDong(first.address_name || first.road_address_name || '');
-          return {
+          resolved = {
             lat: Number(first.y),
             lng: Number(first.x),
             gu,
@@ -799,34 +922,64 @@ export async function resolveNeighborhoodCenter(
   }
 
   const clean = neighborhood.trim();
-  const isLandmark = LANDMARK_SUFFIX_REGEX.test(clean);
-  const probeQueries = isLandmark
-    ? [clean]
-    : [
-        clean.endsWith('역') ? clean : `${clean}역`,
-        `${clean} 주민센터`,
-        clean,
-      ];
+  const compactClean = clean.replace(/\s+/g, '');
 
-  const core = normalizeAreaToken(clean);
+  if (!resolved) {
+    // 공원 등 대형 부지는 인접 동명 지하철역이 있으면 역 출입구 상권을 우선 채택
+    const skipStationProbe = SKIP_STATION_PROBE_REGEX.test(clean);
+    const probeQueries = skipStationProbe ? [clean] : [`${clean}역`, clean];
+    const core = normalizeAreaToken(clean);
 
-  for (const probe of probeQueries) {
-    const items = await fetchRawNaverLocal(probe, naverClientId, naverClientSecret, 'random');
-    for (const item of items) {
-      const lng = Number(item.mapx) / 1e7;
-      const lat = Number(item.mapy) / 1e7;
-      if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat <= 33 || lng <= 124) continue;
+    for (const probe of probeQueries) {
+      const isStationProbe = !skipStationProbe && probe !== clean;
+      const items = await fetchRawNaverLocal(probe, naverClientId, naverClientSecret, 'random');
 
-      const addr = `${item.roadAddress || ''} ${item.address || ''}`.replace(/\s+/g, '');
-      const title = stripHtmlTags(item.title || '').replace(/\s+/g, '');
-      if (addr.includes(core) || title.includes(core) || probe === clean) {
-        const { gu, dong } = extractGuAndDong(item.address || item.roadAddress || '');
-        return { lat, lng, gu, dong, source: 'naver' };
+      for (const item of items) {
+        const lng = Number(item.mapx) / 1e7;
+        const lat = Number(item.mapy) / 1e7;
+        if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat <= 33 || lng <= 124) continue;
+
+        const title = stripHtmlTags(item.title || '').replace(/\s+/g, '');
+        const titleNoParens = title.replace(/\([^)]*\)/g, '');
+        const category = (item.category || '').trim();
+        const addr = `${item.roadAddress || ''} ${item.address || ''}`.replace(/\s+/g, '');
+
+        if (isStationProbe) {
+          const isFood = isFoodOrCafeCategory(category, title);
+          const isTransitCategory = /(지하철|전철|도시철도|철도|교통)/.test(category);
+          const exactStation =
+            titleNoParens === `${compactClean}역` ||
+            (isTransitCategory && titleNoParens.startsWith(`${compactClean}역`));
+          if (!isFood && exactStation) {
+            const { gu, dong } = extractGuAndDong(item.address || item.roadAddress || '');
+            resolved = { lat, lng, gu, dong, source: 'naver' };
+            break;
+          }
+          continue;
+        }
+
+        if (addr.includes(core) || title.includes(core) || probe === clean) {
+          const { gu, dong } = extractGuAndDong(item.address || item.roadAddress || '');
+          resolved = { lat, lng, gu, dong, source: 'naver' };
+          break;
+        }
       }
+      if (resolved) break;
     }
   }
 
-  return null;
+  if (!resolved) return null;
+
+  // 주변 700m 이내 주요 도로명(상위 3개)·경계 행정동(상위 3개) 자동 탐색
+  const [probeA, probeB] = await Promise.all([
+    fetchRawNaverLocal(`${clean} 맛집`, naverClientId, naverClientSecret, 'random'),
+    fetchRawNaverLocal(`${clean} 분식`, naverClientId, naverClientSecret, 'random'),
+  ]);
+  const { roads, dongs } = extractNearbyAreasFromItems([...probeA, ...probeB], resolved, 700);
+  resolved.nearbyRoads = roads;
+  resolved.nearbyDongs = dongs;
+
+  return resolved;
 }
 
 export async function searchVerifiedPlacesWithFallback(options: {
@@ -867,9 +1020,46 @@ export async function searchVerifiedPlacesWithFallback(options: {
     hunger,
   } = options;
 
+  const excludeCafe = hunger === '많이' || hunger === '중간';
+  const radiusSteps = Array.from(
+    new Set([Math.min(850, maxRadiusMeters), maxRadiusMeters])
+  ).sort((a, b) => a - b);
+
+  const verifyAdaptive = (
+    naverRaw: NaverRawPlace[],
+    kakaoRaw: KakaoRawPlace[],
+    opts: CandidateFilterOptions
+  ) => {
+    let lastResult = verifyNaverCandidates(
+      naverRaw,
+      center,
+      neighborhood,
+      slotIndex,
+      radiusSteps[radiusSteps.length - 1],
+      kakaoRaw,
+      allDislikes,
+      opts
+    );
+    for (const radius of radiusSteps) {
+      const res = verifyNaverCandidates(
+        naverRaw,
+        center,
+        neighborhood,
+        slotIndex,
+        radius,
+        kakaoRaw,
+        allDislikes,
+        opts
+      );
+      lastResult = res;
+      if (res.places.length > 0) return res;
+    }
+    return lastResult;
+  };
+
   const fetchCandidateRaw = async (kw: string) => {
     const [naverRaw, kakaoRaw] = await Promise.all([
-      fetchExpandedNaverLocal(neighborhood, kw, center, naverClientId, naverClientSecret, true),
+      fetchExpandedNaverLocal(neighborhood, kw, center, naverClientId, naverClientSecret),
       kakaoRestKey
         ? fetchRawKakaoLocal(kw, center, kakaoRestKey, maxRadiusMeters)
         : Promise.resolve([]),
@@ -878,16 +1068,13 @@ export async function searchVerifiedPlacesWithFallback(options: {
   };
 
   const primaryRaw = await fetchCandidateRaw(primaryKeyword);
-  const firstStrict = verifyNaverCandidates(
-    primaryRaw.naverRaw,
-    center,
-    neighborhood,
-    slotIndex,
-    maxRadiusMeters,
-    primaryRaw.kakaoRaw,
-    allDislikes,
-    { excludeFranchise, priceRange, hunger, sortMode: 'balanced' }
-  );
+  const firstStrict = verifyAdaptive(primaryRaw.naverRaw, primaryRaw.kakaoRaw, {
+    excludeFranchise,
+    priceRange,
+    hunger,
+    sortMode: 'balanced',
+    excludeCafe,
+  });
 
   if (firstStrict.places.length > 0) {
     return {
@@ -907,16 +1094,13 @@ export async function searchVerifiedPlacesWithFallback(options: {
 
   if (hasDistinctFallback) {
     fallbackRaw = await fetchCandidateRaw(cleanFallback);
-    const secondStrict = verifyNaverCandidates(
-      fallbackRaw.naverRaw,
-      center,
-      neighborhood,
-      slotIndex,
-      maxRadiusMeters,
-      fallbackRaw.kakaoRaw,
-      allDislikes,
-      { excludeFranchise, priceRange, hunger, sortMode: 'balanced' }
-    );
+    const secondStrict = verifyAdaptive(fallbackRaw.naverRaw, fallbackRaw.kakaoRaw, {
+      excludeFranchise,
+      priceRange,
+      hunger,
+      sortMode: 'balanced',
+      excludeCafe,
+    });
     totalFilteredOut += secondStrict.filteredOutCount;
 
     if (secondStrict.places.length > 0) {
@@ -932,16 +1116,13 @@ export async function searchVerifiedPlacesWithFallback(options: {
   }
 
   if (priceRange !== '전체' && hunger !== '디저트') {
-    const relaxedPrimary = verifyNaverCandidates(
-      primaryRaw.naverRaw,
-      center,
-      neighborhood,
-      slotIndex,
-      maxRadiusMeters,
-      primaryRaw.kakaoRaw,
-      allDislikes,
-      { excludeFranchise, priceRange: '전체', hunger, sortMode: 'balanced' }
-    );
+    const relaxedPrimary = verifyAdaptive(primaryRaw.naverRaw, primaryRaw.kakaoRaw, {
+      excludeFranchise,
+      priceRange: '전체',
+      hunger,
+      sortMode: 'balanced',
+      excludeCafe,
+    });
     if (relaxedPrimary.places.length > 0) {
       return {
         places: relaxedPrimary.places.slice(0, 3),
@@ -953,16 +1134,13 @@ export async function searchVerifiedPlacesWithFallback(options: {
       };
     }
     if (fallbackRaw) {
-      const relaxedFallback = verifyNaverCandidates(
-        fallbackRaw.naverRaw,
-        center,
-        neighborhood,
-        slotIndex,
-        maxRadiusMeters,
-        fallbackRaw.kakaoRaw,
-        allDislikes,
-        { excludeFranchise, priceRange: '전체', hunger, sortMode: 'balanced' }
-      );
+      const relaxedFallback = verifyAdaptive(fallbackRaw.naverRaw, fallbackRaw.kakaoRaw, {
+        excludeFranchise,
+        priceRange: '전체',
+        hunger,
+        sortMode: 'balanced',
+        excludeCafe,
+      });
       if (relaxedFallback.places.length > 0) {
         return {
           places: relaxedFallback.places.slice(0, 3),
@@ -977,16 +1155,13 @@ export async function searchVerifiedPlacesWithFallback(options: {
   }
 
   if (excludeFranchise) {
-    const noFranchisePrimary = verifyNaverCandidates(
-      primaryRaw.naverRaw,
-      center,
-      neighborhood,
-      slotIndex,
-      maxRadiusMeters,
-      primaryRaw.kakaoRaw,
-      allDislikes,
-      { excludeFranchise: false, priceRange: '전체', hunger, sortMode: 'balanced' }
-    );
+    const noFranchisePrimary = verifyAdaptive(primaryRaw.naverRaw, primaryRaw.kakaoRaw, {
+      excludeFranchise: false,
+      priceRange: '전체',
+      hunger,
+      sortMode: 'balanced',
+      excludeCafe: false,
+    });
     if (noFranchisePrimary.places.length > 0) {
       return {
         places: noFranchisePrimary.places.slice(0, 3),
@@ -998,16 +1173,13 @@ export async function searchVerifiedPlacesWithFallback(options: {
       };
     }
     if (fallbackRaw) {
-      const noFranchiseFallback = verifyNaverCandidates(
-        fallbackRaw.naverRaw,
-        center,
-        neighborhood,
-        slotIndex,
-        maxRadiusMeters,
-        fallbackRaw.kakaoRaw,
-        allDislikes,
-        { excludeFranchise: false, priceRange: '전체', hunger, sortMode: 'balanced' }
-      );
+      const noFranchiseFallback = verifyAdaptive(fallbackRaw.naverRaw, fallbackRaw.kakaoRaw, {
+        excludeFranchise: false,
+        priceRange: '전체',
+        hunger,
+        sortMode: 'balanced',
+        excludeCafe: false,
+      });
       if (noFranchiseFallback.places.length > 0) {
         return {
           places: noFranchiseFallback.places.slice(0, 3),
@@ -1032,7 +1204,8 @@ export async function searchVerifiedPlacesWithFallback(options: {
 }
 
 /**
- * 동네 리뷰 많은 순 TOP 전용 수집기
+ * 동네 리뷰 많은 순 TOP 수집기
+ * 1차 기본 탐색 -> 700m 이내 도로명/경계동 자동 추출 -> 2차 보강 -> 적응형 반경(800/1100/1500m) + 거리점수 정렬
  */
 export async function fetchNeighborhoodTopReviewed(options: {
   neighborhood: string;
@@ -1059,6 +1232,8 @@ export async function fetchNeighborhoodTopReviewed(options: {
     priceRange = '전체',
   } = options;
 
+  const excludeCafe = hunger === '많이' || hunger === '중간';
+
   const queriesByHunger: Record<HungerLevel, { keyword: string; fallbackGenre: string }[]> = {
     디저트: [
       { keyword: '디저트 카페', fallbackGenre: '카페/디저트' },
@@ -1073,22 +1248,26 @@ export async function fetchNeighborhoodTopReviewed(options: {
     ],
     약간: [
       { keyword: '맛집', fallbackGenre: '한식' },
-      { keyword: '분식', fallbackGenre: '분식/간편' },
+      { keyword: '분식 떡볶이', fallbackGenre: '분식/간편' },
       { keyword: '국수 우동', fallbackGenre: '한식' },
+      { keyword: '만두 볶음밥', fallbackGenre: '중식' },
       { keyword: '샐러드 브런치', fallbackGenre: '분식/간편' },
     ],
     중간: [
       { keyword: '맛집', fallbackGenre: '한식' },
-      { keyword: '한식', fallbackGenre: '한식' },
-      { keyword: '일식', fallbackGenre: '일식' },
-      { keyword: '양식', fallbackGenre: '양식' },
-      { keyword: '중식', fallbackGenre: '중식' },
+      { keyword: '국밥 백반', fallbackGenre: '한식' },
+      { keyword: '중식 중국집', fallbackGenre: '중식' },
+      { keyword: '분식 떡볶이', fallbackGenre: '분식/간편' },
+      { keyword: '일식 돈가스', fallbackGenre: '일식' },
+      { keyword: '양식 파스타', fallbackGenre: '양식' },
     ],
     많이: [
       { keyword: '맛집', fallbackGenre: '한식' },
       { keyword: '국밥 백반', fallbackGenre: '한식' },
-      { keyword: '일식 돈가스', fallbackGenre: '일식' },
       { keyword: '중식 중국집', fallbackGenre: '중식' },
+      { keyword: '분식 떡볶이', fallbackGenre: '분식/간편' },
+      { keyword: '일식 돈가스', fallbackGenre: '일식' },
+      { keyword: '만두 볶음밥', fallbackGenre: '중식' },
       { keyword: '양식 파스타', fallbackGenre: '양식' },
     ],
   };
@@ -1099,105 +1278,223 @@ export async function fetchNeighborhoodTopReviewed(options: {
     if (priceRange === '~1만') {
       buckets = [
         { keyword: '국밥 백반', fallbackGenre: '한식' },
-        { keyword: '칼국수 국수', fallbackGenre: '한식' },
-        { keyword: '분식 김밥', fallbackGenre: '분식/간편' },
+        { keyword: '중식 중국집', fallbackGenre: '중식' },
+        { keyword: '분식 떡볶이', fallbackGenre: '분식/간편' },
+        { keyword: '만두 볶음밥', fallbackGenre: '중식' },
         { keyword: '돈가스 우동', fallbackGenre: '일식' },
-        { keyword: '중식 짜장면', fallbackGenre: '중식' },
+        { keyword: '칼국수 국수', fallbackGenre: '한식' },
       ];
     } else if (priceRange === '2만+') {
       buckets = [
         { keyword: '고기 구이', fallbackGenre: '한식' },
+        { keyword: '해물 조개', fallbackGenre: '한식' },
         { keyword: '초밥 일식당', fallbackGenre: '일식' },
         { keyword: '양식 스테이크', fallbackGenre: '양식' },
-        { keyword: '한정식 보쌈', fallbackGenre: '한식' },
         { keyword: '중식 요리', fallbackGenre: '중식' },
       ];
     }
   }
 
-  if (excludeFranchise) {
-    buckets.push(
-      hunger === '디저트'
-        ? { keyword: '개인 카페', fallbackGenre: '카페/디저트' }
-        : { keyword: '가성비 노포', fallbackGenre: '한식' }
-    );
-  }
-
-  const rawBuckets = await Promise.all(
-    buckets.map(async ({ keyword, fallbackGenre }, bucketIdx) => {
-      const [naverRaw, kakaoRaw] = await Promise.all([
-        fetchExpandedNaverLocal(
-          neighborhood,
-          keyword,
-          center,
-          naverClientId,
-          naverClientSecret,
-          bucketIdx < 4 // 주요 4개 버킷에 행정동 보강 검색 병행
-        ),
+  // 1차 탐색: 입력 장소명 기준 정확도순(random) + 리뷰순(comment)
+  const stage1Buckets = await Promise.all(
+    buckets.map(async ({ keyword, fallbackGenre }) => {
+      const baseQuery = `${neighborhood} ${keyword}`.trim();
+      const [randomItems, commentItems, kakaoRaw] = await Promise.all([
+        fetchRawNaverLocal(baseQuery, naverClientId, naverClientSecret, 'random'),
+        fetchRawNaverLocal(baseQuery, naverClientId, naverClientSecret, 'comment'),
         kakaoRestKey
           ? fetchRawKakaoLocal(keyword, center, kakaoRestKey, maxRadiusMeters)
           : Promise.resolve([]),
       ]);
-      return { fallbackGenre, naverRaw, kakaoRaw };
+      return { keyword, fallbackGenre, randomItems, commentItems, kakaoRaw };
     })
   );
 
-  const buildMerged = (opts: CandidateFilterOptions): PlaceItem[] => {
+  // 1차 결과에서 700m 이내 주변 도로명(상위 3개) + 경계 행정동(상위 3개) 자동 추출
+  const allStage1Items = stage1Buckets.flatMap((b) => [...b.randomItems, ...b.commentItems]);
+  const extracted = extractNearbyAreasFromItems(allStage1Items, center, 700);
+  const autoRoads = Array.from(
+    new Set([...extracted.roads, ...(center?.nearbyRoads || [])])
+  ).slice(0, 3);
+  const autoDongs = Array.from(
+    new Set([...extracted.dongs, ...(center?.nearbyDongs || [])])
+  )
+    .filter((d) => d.length >= 2 && !neighborhood.includes(d.replace(/\d+동$/, '')))
+    .slice(0, 3);
+
+  const enrichedCenter: NeighborhoodCenter | null = center
+    ? { ...center, nearbyRoads: autoRoads, nearbyDongs: autoDongs }
+    : null;
+
+  const stage2Specs: { keyword: string; fallbackGenre: string }[] =
+    hunger === '디저트'
+      ? [
+          { keyword: '카페', fallbackGenre: '카페/디저트' },
+          { keyword: '디저트', fallbackGenre: '카페/디저트' },
+        ]
+      : priceRange === '2만+'
+        ? [
+            { keyword: '고기', fallbackGenre: '한식' },
+            { keyword: '중식', fallbackGenre: '중식' },
+          ]
+        : [
+            { keyword: '중식', fallbackGenre: '중식' },
+            { keyword: '만두', fallbackGenre: '중식' },
+            { keyword: '분식', fallbackGenre: '분식/간편' },
+          ];
+
+  const stage2Tasks: {
+    area: string;
+    source: 'road' | 'dong';
+    keyword: string;
+    fallbackGenre: string;
+  }[] = [];
+
+  autoRoads.forEach((road) => {
+    stage2Specs.forEach((spec) => {
+      stage2Tasks.push({ area: road, source: 'road', ...spec });
+    });
+  });
+
+  autoDongs.forEach((dong) => {
+    stage2Tasks.push({
+      area: dong,
+      source: 'dong',
+      keyword: hunger === '디저트' ? '카페' : '중식',
+      fallbackGenre: hunger === '디저트' ? '카페/디저트' : '중식',
+    });
+  });
+
+  const stage2Results = await Promise.all(
+    stage2Tasks.map(async (task) => ({
+      ...task,
+      items: await fetchRawNaverLocal(
+        `${task.area} ${task.keyword}`.trim(),
+        naverClientId,
+        naverClientSecret,
+        'random'
+      ),
+    }))
+  );
+
+  const rawBuckets = stage1Buckets.map((b) => {
+    const extraForBucket = stage2Results
+      .filter((r) => r.fallbackGenre === b.fallbackGenre)
+      .map((r) => ({ source: r.source, items: r.items }));
+
+    const mergedRaw = mergeNaverRawLists([
+      { source: 'random', items: b.randomItems },
+      { source: 'comment', items: b.commentItems },
+      ...extraForBucket,
+    ]);
+
+    return {
+      fallbackGenre: b.fallbackGenre,
+      naverRaw: mergedRaw,
+      kakaoRaw: b.kakaoRaw,
+    };
+  });
+
+  const buildMerged = (opts: CandidateFilterOptions, radiusMeters: number): PlaceItem[] => {
+    const globalScoreMap = new Map<string, number>();
+
     const perBucket = rawBuckets.map(({ fallbackGenre, naverRaw, kakaoRaw }) => {
-      const verified = verifyNaverCandidates(
+      const verified = verifyNaverCandidatesWithScores(
         naverRaw,
-        center,
+        enrichedCenter,
         neighborhood,
         99,
-        maxRadiusMeters,
+        radiusMeters,
         kakaoRaw,
         allDislikes,
         { ...opts, sortMode: 'review' }
       );
+      verified.scoreMap.forEach((val, key) => {
+        const prev = globalScoreMap.get(key);
+        if (prev === undefined || val > prev) globalScoreMap.set(key, val);
+      });
       return verified.places.map((p) => ({
         ...p,
         genreBucket: p.genreBucket === '기타' ? fallbackGenre : p.genreBucket,
       }));
     });
 
-    const merged: PlaceItem[] = [];
+    // 장르 다양성을 위해 depth별 인터리빙으로 최대 15개 선정
+    const selected: PlaceItem[] = [];
     const seen = new Set<string>();
     const maxDepth = Math.max(0, ...perBucket.map((list) => list.length));
 
-    for (let depth = 0; depth < maxDepth; depth++) {
+    outer: for (let depth = 0; depth < maxDepth; depth++) {
       for (const list of perBucket) {
         const item = list[depth];
         if (!item) continue;
         const key = normalizeStoreName(item.title) || item.title;
         if (seen.has(key)) continue;
         seen.add(key);
-        merged.push({
-          ...item,
-          id: `top-${merged.length}-${item.title}`,
-          slotIndex: 99,
-          rankInSlot: merged.length + 1,
-        });
-        if (merged.length >= 15) return merged;
+        selected.push(item);
+        if (selected.length >= 15) break outer;
       }
     }
 
-    return merged;
+    // 최종 15개를 거리 포함 점수로 재정렬 (근거리 매장이 원거리 매장 위로 올라오도록)
+    selected.sort((a, b) => {
+      const sa = globalScoreMap.get(normalizeStoreName(a.title) || a.title) ?? 0;
+      const sb = globalScoreMap.get(normalizeStoreName(b.title) || b.title) ?? 0;
+      if (sb !== sa) return sb - sa;
+      const da = a.distanceMeters ?? Number.MAX_SAFE_INTEGER;
+      const db = b.distanceMeters ?? Number.MAX_SAFE_INTEGER;
+      return da - db;
+    });
+
+    return selected.map((item, idx) => ({
+      ...item,
+      id: `top-${idx}-${item.title}`,
+      slotIndex: 99,
+      rankInSlot: idx + 1,
+    }));
   };
 
-  const strictMerged = buildMerged({ excludeFranchise, priceRange, hunger });
+  // 적응형 반경: 800m 안에서 6곳 이상 나오면 바로 컷, 부족할 때만 1,100m -> maxRadiusMeters 확장
+  const radiusSteps = Array.from(
+    new Set([Math.min(800, maxRadiusMeters), Math.min(1100, maxRadiusMeters), maxRadiusMeters])
+  ).sort((a, b) => a - b);
+
+  const runAdaptive = (opts: CandidateFilterOptions): PlaceItem[] => {
+    let best: PlaceItem[] = [];
+    for (const r of radiusSteps) {
+      const res = buildMerged(opts, r);
+      best = res;
+      if (res.length >= 6) return res;
+    }
+    return best;
+  };
+
+  const strictMerged = runAdaptive({ excludeFranchise, priceRange, hunger, excludeCafe });
   if (strictMerged.length > 0) {
     return { places: strictMerged, filterRelaxed: null };
   }
 
   if (priceRange !== '전체' && hunger !== '디저트') {
-    const priceRelaxed = buildMerged({ excludeFranchise, priceRange: '전체', hunger });
+    const priceRelaxed = runAdaptive({ excludeFranchise, priceRange: '전체', hunger, excludeCafe });
     if (priceRelaxed.length > 0) {
       return { places: priceRelaxed, filterRelaxed: 'price' };
     }
   }
 
+  if (excludeCafe) {
+    const cafeRelaxed = runAdaptive({ excludeFranchise, priceRange: '전체', hunger, excludeCafe: false });
+    if (cafeRelaxed.length > 0) {
+      return { places: cafeRelaxed, filterRelaxed: null };
+    }
+  }
+
   if (excludeFranchise) {
-    const franchiseRelaxed = buildMerged({ excludeFranchise: false, priceRange: '전체', hunger });
+    const franchiseRelaxed = runAdaptive({
+      excludeFranchise: false,
+      priceRange: '전체',
+      hunger,
+      excludeCafe: false,
+    });
     if (franchiseRelaxed.length > 0) {
       return { places: franchiseRelaxed, filterRelaxed: 'franchise' };
     }
